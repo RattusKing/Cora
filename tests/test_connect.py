@@ -338,3 +338,34 @@ def test_a_typed_verdict_after_a_relayed_one_clears_the_warning(conn):
     connect.human_check(conn, card["id"], "no", "stronger", via="cli")
     assert len(db.human_checks(conn, card["id"])) == 2  # both verdicts kept, never overwritten
     assert ledger.get(conn, card["id"]).status == "overclaim"
+
+
+def test_a_database_without_the_new_columns_upgrades(tmp_path):
+    """gate_log.source and human_check.via arrive by migration, not only in a fresh schema."""
+    import sqlite3
+
+    path = tmp_path / "older.db"
+    c = db.connect(path)
+    c.close()
+    raw = sqlite3.connect(path)  # strip the new columns to mimic an older database
+    raw.executescript(
+        """
+        ALTER TABLE gate_log DROP COLUMN source;
+        ALTER TABLE human_check DROP COLUMN via;
+        INSERT INTO gate_log (card_id, n_items, n_passed, n_failed, reasons, created_at)
+            VALUES ('c1', 2, 1, 1, '["quote_not_in_abstract"]', 'x');
+        INSERT INTO human_check (card_id, supported, strength, passed, note, created_at)
+            VALUES ('c1', 'yes', 'equal', 1, '', 'x');
+        """
+    )
+    raw.commit()
+    raw.close()
+
+    c2 = db.connect(path)  # the migration runs here
+    assert "source" in {r[1] for r in c2.execute("PRAGMA table_info(gate_log)")}
+    assert "via" in {r[1] for r in c2.execute("PRAGMA table_info(human_check)")}
+    rows = db.human_checks(c2)
+    assert len(rows) == 1 and rows[0]["via"] == "cli"  # the only path that existed before
+    g = metrics.compute(c2)["gate"]
+    assert g["by_source"]["cli"]["failed"] == 1 and g["fabrication_rate"] == 0.5
+    c2.close()
