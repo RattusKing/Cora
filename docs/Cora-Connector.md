@@ -44,12 +44,26 @@ Tested in `tests/test_connect.py` and, over a real stdio connection, in
   steering rule on a single sentence. Field sizes are bounded, and the human-lever note
   ("animal data only - no human application") is Cora's line, not the model's.
 - **Set a card's status, band or groundedness.** All computed from what survived.
-- **Pass off a strong claim.** With no second model available, the mechanical strength check
-  runs alone and a pattern using causal words its quotes do not use fails closed.
+- **Pad the card.** The same quote twice is one piece of evidence, in any casing, and an
+  overlapping span of a sentence already cited is not a second piece either.
 
 A caller that tries anyway gets the card back with the offending citation deleted, the
 reason in plain words, and a `next_step_for_you` telling it to re-read the abstract — and to
 say so to the user, because Cora counted it.
+
+## What it does NOT check
+
+**Meaning.** The strength check without a judge is lexical: it asks whether each strong word
+appears anywhere in the union of the quotes, with no relation to the claim. A caller that
+cites one unrelated quote containing "confirms" passes it. Reproduced on the real corpus
+during review — *"Hyaluronan confirms cancer resistance in the naked mole-rat"* went from
+`overclaim` to `gated` purely by adding an unrelated naked mole-rat sentence that happens to
+contain the word.
+
+This cannot be fixed without a second model, which is the thing the connector exists to do
+without. So Cora does not pretend: the card is flagged `strong language … with no semantic
+check`, and the human verdict is what that flag is waiting for. `cora ask` with credentials
+is still the path with a real independent judge.
 
 ## Two things this design had to get right
 
@@ -72,16 +86,16 @@ version of the review page sketched in conversation; the page itself is still to
 fixes it and resubmits — so counting every submission would make the rate *improve* the more
 often the gate had to catch something.
 
-A submission is counted as a retry when its query was already used in this connector
-session, **or** when it re-cites a paper whose quote the gate has already thrown out here —
-which is what "fix the quote and send it again" actually looks like. Keying on the query
-alone was too easy to slip: a caller that reworded between attempts read as a first attempt
-every time.
+The first answer was to count only the first submission per query. Review killed it: the
+query is a caller-supplied string, so the caller chose which of its submissions counted —
+and a call that failed validation and stored nothing still burned the slot, so every real
+submission after it was logged as a retry. A rate the measured party controls measures
+nothing.
 
-It is still a heuristic over one session, so `metrics` does not ask anyone to take it on
-faith: the headline rate is over first attempts, `fabrication_rate_all_attempts` sits beside
-it, and `gate.by_source` shows the split. Cheap to get right now, impossible to reconstruct
-later.
+So the headline is every attempt. The retry split is still recorded (`source` on
+`gate_log`, `gate.by_source` in metrics) because it is genuinely interesting and impossible
+to reconstruct later, and `fabrication_rate_first_attempts` is derived from it — but it is
+labelled indicative, and it is not the headline.
 
 ## Shape
 

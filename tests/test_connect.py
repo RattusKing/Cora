@@ -6,7 +6,7 @@ real path a user's assistant takes. The protocol adapter is tested separately.
 
 import pytest
 
-from cora import connect, db, ledger, metrics
+from cora import connect, db, generate, ledger, metrics
 
 GOOD = ("Naked mole-rats (Heterocephalus glaber) show remarkable longevity relative to body size.")
 GOOD2 = ("Hypoxia tolerance in the naked mole-rat is associated with altered fructose metabolism in the brain.")
@@ -137,9 +137,12 @@ def test_human_check_rejects_a_verdict_it_does_not_understand(conn):
 
 # --- honest accounting ------------------------------------------------------------
 
-def test_a_retry_does_not_flatter_the_fabrication_rate(conn):
-    """A caller whose citation is rejected will fix it and resubmit. If retries counted,
-    the headline rate would improve the more often the gate had to catch something."""
+def test_the_headline_fabrication_rate_counts_every_attempt(conn):
+    """The headline must not be a number the measured party can choose.
+
+    "First attempt per query" reads better and is worse: the query is a caller-supplied
+    string, so the caller decides which submissions count. Every quote is counted; the
+    retry split stays available beside it, labelled as indicative."""
     _submit(conn, evidence=[{"pmid": "9999999", "quote": "A fabricated citation, long enough to pass length."}])
     _submit(conn, evidence=[{"pmid": "1000001", "quote": GOOD}], is_retry=True)
 
@@ -147,8 +150,8 @@ def test_a_retry_does_not_flatter_the_fabrication_rate(conn):
     assert g["by_source"]["connector"]["failed"] == 1
     assert g["by_source"]["connector"]["fabrication_rate"] == 1.0
     assert g["by_source"]["connector_retry"]["failed"] == 0
-    assert g["fabrication_rate"] == 1.0           # first attempts only
-    assert g["fabrication_rate_all_attempts"] == 0.5  # diluted, and labelled as such
+    assert g["fabrication_rate"] == 0.5                 # 1 of 2 quotes, all attempts
+    assert g["fabrication_rate_first_attempts"] == 1.0  # indicative, caller-influenced
 
 
 def test_metrics_report_cards_awaiting_a_check(conn):
@@ -369,3 +372,128 @@ def test_a_database_without_the_new_columns_upgrades(tmp_path):
     g = metrics.compute(c2)["gate"]
     assert g["by_source"]["cli"]["failed"] == 1 and g["fabrication_rate"] == 0.5
     c2.close()
+
+
+# --- what a review found, kept from coming back ------------------------------------
+
+def test_a_relayed_verdict_cannot_be_recorded_as_the_persons(conn):
+    """The connector shipped once with the adapter silently defaulting to via="cli", so a
+    verdict the model invented was stored as "typed by you". A false attestation is worse
+    than no provenance, and the unit tests missed it by calling the handler directly."""
+    import inspect
+
+    from cora import mcp_server
+
+    src = inspect.getsource(mcp_server.build_server)
+    human_tool = src.split("def human_check(")[1].split("@server.tool")[0]
+    assert 'via="connector"' in human_tool, "the adapter must not let `via` default"
+
+
+def test_a_human_check_cannot_resurrect_a_card_the_user_rejected(conn):
+    """`state` carries the user's verdict once they give one. Writing the computed status
+    over it let the drafting model un-archive a card the person rejected as wrong."""
+    card = _submit(conn, evidence=[{"pmid": "1000001", "quote": GOOD}, {"pmid": "1000002", "quote": GOOD2}])
+    ledger.feedback(conn, card["id"], "reject:wrong")
+    assert [r["card"].id for r in ledger.list_cards(conn)] == []  # archived
+
+    connect.human_check(conn, card["id"], "yes", "equal")
+    assert [r["card"].id for r in ledger.list_cards(conn)] == [], "the rejection was overturned"
+    row = ledger.get_row(conn, card["id"])
+    assert row["state"] == "archived"
+    # an accepted card keeps its acceptance too
+    other = _submit(conn, query="other", evidence=[{"pmid": "1000001", "quote": GOOD}])
+    ledger.feedback(conn, other["id"], "accept")
+    connect.human_check(conn, other["id"], "no", "stronger")
+    assert ledger.get_row(conn, other["id"])["state"] == "accepted"
+    assert ledger.get(conn, other["id"]).status == "overclaim"  # the card itself is demoted
+
+
+def test_the_latest_verdict_replaces_the_previous_one_on_the_card(conn):
+    """A card showing both supported=no and supported=yes tells the reader nothing."""
+    card = _submit(conn, evidence=[{"pmid": "1000001", "quote": GOOD}, {"pmid": "1000002", "quote": GOOD2}])
+    connect.human_check(conn, card["id"], "no", "stronger", note="overclaims")
+    connect.human_check(conn, card["id"], "yes", "equal", note="re-read it, it is fine")
+    flags = [f for f in ledger.get(conn, card["id"]).flags if f.startswith("human check")]
+    assert len(flags) == 1 and "supported=yes" in flags[0]
+    assert ledger.get(conn, card["id"]).status == "gated"  # a verdict can restore, too
+    assert len(db.human_checks(conn, card["id"])) == 2     # ... and the history is kept
+
+
+def test_a_verdict_cannot_overturn_the_citation_gate(conn):
+    """A verdict judges the pattern. A card whose quotes were all deleted has nothing for
+    any verdict to be about."""
+    card = _submit(conn, evidence=[{"pmid": "9999999", "quote": "Not in the corpus, but long enough."}])
+    assert card["status"] == "ungrounded"
+    connect.human_check(conn, card["id"], "yes", "equal")
+    assert ledger.get(conn, card["id"]).status == "ungrounded"
+
+
+def test_strong_language_is_surfaced_even_when_a_quote_happens_to_contain_the_word(conn):
+    """Without a second model the strength check is lexical: it asks whether each strong
+    word appears SOMEWHERE in the quotes, with no relation to the claim. Citing one
+    unrelated quote that contains the word satisfies it, so the card says so instead of
+    letting a word-level pass read as support."""
+    donor = {"pmid": "1000003", "title": "Unrelated", "retrieved_at": "x", "pub_types": ["Journal Article"],
+             "abstract": "This retrospective study confirms the relative resistance to cancer in this species."}
+    db.upsert_doc(conn, donor, "naked_mole_rat", topic_key="aging")
+    conn.commit()
+    donor_quote = donor["abstract"]
+
+    out = _submit(conn, pattern="Hyaluronan confirms cancer resistance in the naked mole-rat",
+                  evidence=[{"pmid": "1000001", "quote": GOOD}, {"pmid": "1000003", "quote": donor_quote}])
+    # the lexical check passes - the word is present somewhere - but the card is explicit
+    assert out["pattern_check"]["strong_words_not_in_the_quotes"] == []
+    assert any("no semantic check" in f and "confirms" in f for f in out["flags"])
+
+    # a pattern with no strong language gets no such flag
+    plain = _submit(conn, query="plain", pattern="Abstracts report hyaluronan alongside cancer resistance",
+                    evidence=[{"pmid": "1000001", "quote": GOOD}])
+    assert not any("no semantic check" in f for f in plain["flags"])
+
+
+def test_dedupe_matches_the_gate_on_case_and_catches_overlaps(conn):
+    """The gate compares casefolded, so dedupe must too - otherwise the same sentence in
+    capitals counted twice. Overlapping spans of one sentence are not two pieces either."""
+    shouting = _submit(conn, evidence=[{"pmid": "1000001", "quote": GOOD},
+                                       {"pmid": "1000001", "quote": GOOD.upper()}])
+    assert shouting["gate"]["quotes_verified"] == 1 and shouting["duplicates_dropped"] == 1
+
+    overlap = _submit(conn, query="overlap", evidence=[
+        {"pmid": "1000001", "quote": GOOD},
+        {"pmid": "1000001", "quote": GOOD[:-12]},
+        {"pmid": "1000001", "quote": GOOD[6:]},
+    ])
+    assert overlap["gate"]["quotes_verified"] == 1 and overlap["duplicates_dropped"] == 2
+    assert overlap["evidence_band"].startswith("1 verified quote")
+
+
+def test_a_deleted_quote_does_not_fork_a_duplicate_card(conn):
+    """The dedupe key was built from the species the CALLER cited, so appending one junk
+    quote changed the key and slipped a duplicate past the ledger's duplicate check."""
+    first = _submit(conn, evidence=[{"pmid": "1000001", "quote": GOOD}])
+    second = _submit(conn, evidence=[{"pmid": "1000001", "quote": GOOD},
+                                     {"pmid": "3000001", "quote": "A paraphrase of a rockfish paper, long enough."}])
+    assert second["gate"]["quotes_deleted"] == 1
+    assert ledger.get_row(conn, second["id"])["dedupe_key"] == ledger.get_row(conn, first["id"])["dedupe_key"]
+    assert ledger.get_row(conn, second["id"])["duplicate_of"] == first["id"]
+
+
+def test_only_cards_that_asked_for_a_human_check_are_counted_as_awaiting(conn):
+    """A CLI card was judged by an independent model and never carried the flag; counting
+    it made the outstanding-review number useless on any database with history."""
+    from cora.llm import MockLLM
+
+    generate.ask(conn, "longevity lifespan", llm=MockLLM())       # a CLI card
+    assert metrics.compute(conn)["human_check"]["cards_awaiting"] == 0
+    _submit(conn)                                                  # a connector card
+    assert metrics.compute(conn)["human_check"]["cards_awaiting"] == 1
+
+
+def test_a_fabricated_prior_paper_is_reported_not_just_dropped(conn):
+    """It was nulled silently, so a model could tell the user "the nearest prior work is
+    PMID 7777777" and nothing in the result would contradict it."""
+    out = _submit(conn, nearest_prior_pmid="7777777")
+    assert out["nearest_prior_dropped"]["pmid"] == "7777777"
+    assert "not in Cora's corpus" in out["nearest_prior_dropped"]["why"]
+    assert ledger.get(conn, out["id"]).draft.nearest_prior_pmid is None
+    assert "nearest_prior_dropped" not in _submit(conn, query="clean")

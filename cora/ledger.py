@@ -28,14 +28,30 @@ def insert(conn, card: Card) -> Card:
     return card
 
 
-def update_card(conn, card: Card) -> Card:
+# What the user said about a card, as opposed to what the gates computed. `state` carries
+# both, so an edit must never overwrite one with the other.
+FEEDBACK_STATES = ("accepted", "archived", "dig_deeper")
+
+
+def update_card(conn, card: Card, commit: bool = True) -> Card:
     """Persist an edited card. Used when a human check changes its status and flags; the
-    gate summary and evidence are never rewritten this way."""
-    conn.execute(
-        "UPDATE ledger SET card_json = ?, state = ? WHERE id = ?",
-        (card.model_dump_json(), card.status, card.id),
-    )
-    conn.commit()
+    gate summary and evidence are never rewritten this way.
+
+    `state` holds the user's verdict once they have given one (accepted / archived /
+    dig_deeper) and the computed status before that. Writing the status over a feedback
+    state would let a later edit un-archive a card the user rejected as wrong - so a
+    feedback state is left alone and only the stored card is updated.
+    """
+    row = conn.execute("SELECT state FROM ledger WHERE id = ?", (card.id,)).fetchone()
+    if row is not None and row["state"] in FEEDBACK_STATES:
+        conn.execute("UPDATE ledger SET card_json = ? WHERE id = ?", (card.model_dump_json(), card.id))
+    else:
+        conn.execute(
+            "UPDATE ledger SET card_json = ?, state = ? WHERE id = ?",
+            (card.model_dump_json(), card.status, card.id),
+        )
+    if commit:
+        conn.commit()
     return card
 
 

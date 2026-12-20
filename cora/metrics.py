@@ -41,6 +41,9 @@ def compute(conn, topic_keys: list[str] | None = None) -> dict:
         }
     first_items = sum(v["items"] for k, v in by_source.items() if k != "connector_retry")
     first_failed = sum(v["failed"] for k, v in by_source.items() if k != "connector_retry")
+    # The headline is every attempt. "First attempt per query" sounded better and was
+    # worse: the query is a string the caller chooses, so the caller decided which of its
+    # submissions counted. A rate the measured party controls measures nothing.
     reasons: dict[str, int] = {}
     for r in conn.execute("SELECT reasons FROM gate_log").fetchall():
         for reason in json.loads(r["reasons"] or "[]"):
@@ -75,8 +78,13 @@ def compute(conn, topic_keys: list[str] | None = None) -> dict:
         "cards_touched": rc["cards_touched"], "source_flags": rc["flags"], "unseen_updates": unseen,
     }
     hc = conn.execute("SELECT COUNT(*) AS n, COALESCE(SUM(passed),0) AS passed FROM human_check").fetchone()
+    # Only cards that ASKED for a human check: a CLI card was judged by an independent
+    # model and never carried the flag, so counting it here made the number useless on any
+    # database with history.
     awaiting = conn.execute(
-        "SELECT COUNT(*) AS n FROM ledger WHERE id NOT IN (SELECT card_id FROM human_check)"
+        """SELECT COUNT(*) AS n FROM ledger
+           WHERE card_json LIKE '%awaiting independent human check%'
+             AND id NOT IN (SELECT card_id FROM human_check)"""
     ).fetchone()["n"]
     g_rows = conn.execute("SELECT extractor, COUNT(*) AS n FROM findings GROUP BY extractor").fetchall()
     graph_stats = {"findings": sum(r["n"] for r in g_rows), "by_extractor": {r["extractor"]: r["n"] for r in g_rows}}
@@ -95,9 +103,9 @@ def compute(conn, topic_keys: list[str] | None = None) -> dict:
         "cards": {"total": n_cards, "grounded": n_grounded, "duplicates": n_dupes},
         "gate": {
             "items": g["items"], "passed": g["passed"], "failed": g["failed"],
-            # The headline excludes connector retries; `by_source` has the breakdown.
-            "fabrication_rate": (first_failed / first_items) if first_items else 0.0,
-            "fabrication_rate_all_attempts": (g["failed"] / g["items"]) if g["items"] else 0.0,
+            "fabrication_rate": (g["failed"] / g["items"]) if g["items"] else 0.0,
+            # Kept beside it, clearly labelled as the caller-influenced figure it is.
+            "fabrication_rate_first_attempts": (first_failed / first_items) if first_items else 0.0,
             "deletion_rate": (g["failed"] / g["items"]) if g["items"] else 0.0,
             "by_source": by_source,
             "failure_reasons": reasons,

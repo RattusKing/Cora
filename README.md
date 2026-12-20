@@ -67,7 +67,7 @@ health; Cora is not a tool for making anything more dangerous.
 | Topic packs | Done: five built-in topics (aging, regeneration, cancer resistance, low-oxygen tolerance, hibernation) plus custom topics. One PubMed query per (topic, species) pair; abstracts, cards, findings and convergence are all scoped to the topics you enable; `cora topics` picks them; a pre-topics database is migrated to `aging` without re-downloading anything |
 | Graph-lite convergence | Done: `cora graph build` turns every abstract into gate-verified **findings** (species × mechanism × tier × direction, verbatim quote, primary vs review); `cora graph converge` ranks mechanisms by independent lineages with a **permutation p-value**; cards carry computed convergence for the mechanisms their pattern names. First real run: broad mechanisms reach all five lineages but **none beats the null**, which is the honest answer for lexicon matches over abstracts |
 | Connector (MCP) | Done: `cora connect` exposes Cora as an MCP server, so the assistant you already pay for drafts the cards and Cora still decides what survives. 13 tools; runs on your machine against your own database. Every connector card is flagged until *you* record an independent verdict (`cora check`), because the drafting model cannot grade its own work. Retried submissions are counted separately so a rejected citation cannot flatter the fabrication rate. Design note: `docs/Cora-Connector.md` |
-| Tests | 172 passing on Python 3.10–3.13; no network, no credentials. GitHub Actions runs them on every pull request and every push to `main` |
+| Tests | 184 passing on Python 3.10–3.13; no network, no credentials. GitHub Actions runs them on every pull request and every push to `main` |
 | One-command setup | `cora setup` picks topics on first run, then runs PubMed ingest, AnAge, graph build and a canary check, reports each step, and is safe to re-run. Re-run: about 1 second |
 | Real-data checks | November 2026, all five topics against live PubMed: **6,553 unique abstracts** over 34 topic/species pairs (aging 662, regeneration 3,593, hibernation 1,535, low-oxygen 558, cancer resistance 422; a paper two topics both find is stored once), **34,732 findings with 0 dropped by the gate**, canaries 96 of 96 known-bad caught and 20 of 20 known-good passed. A fresh **aging-only** install reproduces at 662 abstracts / 1,717 findings, 0 dropped, canaries 95 of 95 — and still **no mechanism beats the null** (lowest permutation p = 0.49). (Findings are per paper *and* species, so the same topic yields more of them inside a multi-topic corpus, where a paper can carry species links from another topic's panel; the aging-only figure is the reproducible one.) A fresh single-topic install takes about 3 minutes of PubMed fetching; a re-run about 1 second. Reviewing the new lexicons on those abstracts found and fixed two real bugs (below). AnAge 4,645 rows. Mock cards gate cleanly in every topic |
 | Lexicon review (the new topics) | Sampling real findings for all 19 new mechanism keys found two defects, both fixed: (1) a negation in **one clause** marked the whole sentence negative — "AMPK increased in adipose tissue, *but* not in liver" was recorded as a negative result for adipose tissue; tier and direction are now read from the clauses that name the mechanism, which cut mixed-sentence negatives from 45% to 27% of all negatives, the remainder being genuine; (2) a bare "nitrogen balance" pattern matched brain glutamine metabolism, not muscle sparing. The four new lexicons stay **beta** until they have been used |
@@ -127,8 +127,14 @@ Thirteen tools: `search_corpus`, `submit_card`, `list_cards`, `show_card`, `huma
 | Paraphrase, stitch, alter a word, strip a hedge | Deletes it — the quote must be exact |
 | Claim a species | Reads species from the corpus for each cited PMID |
 | Set the card's status or evidence band | Computes both from what survived |
-| Write a causal claim its quotes do not support | Flags it and fails the card closed |
-| Pad the card by repeating one quote | Counts it once — the band must be earned |
+| Pad the card by repeating one quote | Counts it once, in any casing or overlap — the band must be earned |
+| Claim a nearest prior paper that doesn't exist | Drops it and tells you it did |
+
+**What it only half-does.** Causal language is checked *lexically*: Cora asks whether each
+strong word ("proves", "confirms", "causes") appears anywhere in the quotes. That is word
+matching, not meaning — cite one unrelated quote containing the word and the check passes.
+The card is flagged `strong language … with no semantic check` when this applies, and the
+CLI path (`cora ask`) remains the one with a real second model judging the claim.
 
 **The independent check is yours.** A connector has no second model, and the drafting model
 cannot grade its own work — so every card is flagged `awaiting independent human check`
@@ -147,12 +153,11 @@ assistant** rather than typed by you — a verdict passed on by a model is still
 assertion, which is the one thing Cora never takes on trust. Both are kept; a later `cora
 check` at a terminal is recorded as yours.
 
-**Honest counting.** When the gate rejects a quote your assistant will fix it and resubmit.
-Counting every attempt would make the fabrication rate *improve* the more often the gate had
-to catch something, so a submission counts as a retry when its query was already used
-in the session *or* when it re-cites a paper the gate already rejected. It is a heuristic,
-so `cora metrics` shows the split (`gate.by_source`) and the all-attempts rate beside the
-headline rather than asking you to trust one number.
+**Honest counting.** `cora metrics` reports the fabrication rate over **every** quote ever
+submitted. A first-attempts-only figure sounded better and was worse: the key was a string
+the caller chose, so the caller decided which of its submissions counted. It is still shown,
+beside the headline and labelled as indicative, along with the per-source split
+(`gate.by_source`) — but the number that cannot be gamed is the headline one.
 
 ### Wiring it up
 

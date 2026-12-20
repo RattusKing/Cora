@@ -255,8 +255,16 @@ def connect(path: str | Path | None = None) -> sqlite3.Connection:
     target = str(path) if path is not None else str(config.DB_PATH)
     if target != ":memory:":
         Path(target).parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(target)
+    conn = sqlite3.connect(target, timeout=30.0)
     conn.row_factory = sqlite3.Row
+    if target != ":memory:":
+        # WAL lets the connector read while `cora setup` or `graph build` is writing, and
+        # the longer busy timeout rides out the write itself instead of raising mid-turn.
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+        except sqlite3.DatabaseError:  # a filesystem that cannot do WAL: keep the default
+            pass
+    conn.execute("PRAGMA busy_timeout=30000")
     conn.executescript(SCHEMA)
     _migrate(conn)
     conn.commit()
@@ -530,12 +538,15 @@ def log_gate(conn: sqlite3.Connection, card_id: str | None, n_items: int, n_pass
     conn.commit()
 
 
-def log_human_check(conn: sqlite3.Connection, card_id: str, supported: str, strength: str, passed: bool, note: str = "", via: str = "cli") -> None:
+def log_human_check(conn: sqlite3.Connection, card_id: str, supported: str, strength: str, passed: bool, note: str = "", via: str = "cli", commit: bool = True) -> None:
+    """`commit=False` lets the caller fold this into a wider transaction, so a verdict and
+    the card it changes are written together or not at all."""
     conn.execute(
         "INSERT INTO human_check (card_id, supported, strength, passed, note, via, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
         (card_id, supported, strength, int(passed), note, via, now_iso()),
     )
-    conn.commit()
+    if commit:
+        conn.commit()
 
 
 def human_checks(conn: sqlite3.Connection, card_id: str | None = None) -> list[dict]:

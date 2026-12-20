@@ -14,6 +14,7 @@ own data/cora.db, which also means their cards survive (a cloud container does n
 
 from __future__ import annotations
 
+import sqlite3
 import sys
 from typing import Any
 
@@ -55,6 +56,11 @@ def build_server(db_path: str | None = None, name: str = "cora"):
             return fn(conn, **kwargs)
         except (connect.ConnectorError, topics.TopicError) as e:
             return {"error": str(e)}
+        except sqlite3.OperationalError as e:
+            # Another process holds the write lock - `cora setup` or `cora graph build`
+            # can hold it for a while. Say so; do not fail the caller's turn.
+            return {"error": f"Cora's database is busy ({e}). Something else is writing to "
+                             "it - wait for that to finish and try again."}
         finally:
             conn.close()
 
@@ -110,7 +116,6 @@ def build_server(db_path: str | None = None, name: str = "cora"):
         key = (query or pattern or "").strip().lower()
         cited = {str(e.get("pmid", "")).strip() for e in evidence if isinstance(e, dict)}
         is_retry = key in submitted or bool(cited & rejected_pmids)
-        submitted.add(key)
         result = run(
             connect.submit_card, query=query, pattern=pattern, evidence=evidence,
             objection=objection, desk_check=desk_check, topic_keys=topics,
@@ -118,6 +123,11 @@ def build_server(db_path: str | None = None, name: str = "cora"):
             human_gene=human_gene, human_direction=human_direction,
             human_lever_type=human_lever_type, is_retry=is_retry,
         )
+        # Only a submission that actually stored a card consumes the key. Otherwise a
+        # call that failed validation and stored nothing would burn the slot, and every
+        # real submission after it would be logged as a retry.
+        if "error" not in result:
+            submitted.add(key)
         for dropped in (result.get("deleted_by_the_gate") or []):
             rejected_pmids.add(dropped["pmid"])
         return result
@@ -141,8 +151,11 @@ def build_server(db_path: str | None = None, name: str = "cora"):
                     "them; tell them `cora check` at a terminal records it as theirs."
     )
     def human_check(card_id: str, supported: str, strength: str, note: str = "") -> dict:
+        # via="connector" is not optional here: a verdict arriving through this tool was
+        # relayed by a model, and recording it as the person's own would be a false
+        # attestation - worse than having no provenance at all.
         return run(connect.human_check, card_id=card_id, supported=supported,
-                   strength=strength, note=note)
+                   strength=strength, note=note, via="connector")
 
     @server.tool(description="Record the user's verdict: accept, reject:wrong, "
                              "reject:uninteresting or dig_deeper.")

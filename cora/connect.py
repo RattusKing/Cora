@@ -23,6 +23,7 @@ reported separately.
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from . import config, db, graph, ledger, metrics, recheck, topics
@@ -204,18 +205,22 @@ def submit_card(
     # one verified quote five times buys a card "5 verified quotes" and clears the
     # two-quote steering rule on the strength of a single sentence.
     items: list[EvidenceItem] = []
-    seen: set[tuple[str, str]] = set()
+    seen: dict[str, list[str]] = {}
     duplicates = 0
     for i, e in enumerate(evidence):
         if not isinstance(e, dict):
             raise ConnectorError(f"evidence[{i}] must be an object with pmid and quote")
         pmid = _text(e.get("pmid"), f"evidence[{i}].pmid", limit=32)
         quote = _text(e.get("quote"), f"evidence[{i}].quote", limit=MAX_QUOTE)
-        key = (pmid, normalize(quote))
-        if key in seen:
+        # The gate compares casefolded (gate.check_item), so dedupe must too, or THE SAME
+        # SENTENCE IN CAPITALS counts twice. Overlapping spans of one sentence are not two
+        # pieces of evidence either, so containment counts as a duplicate as well.
+        norm = normalize(quote).casefold()
+        prior = seen.get(pmid, [])
+        if any(norm == q or norm in q or q in norm for q in prior):
             duplicates += 1
             continue
-        seen.add(key)
+        seen.setdefault(pmid, []).append(norm)
         items.append(EvidenceItem(pmid=pmid, quote=quote,
                                   note=_text(e.get("note"), f"evidence[{i}].note", limit=MAX_NOTE, required=False)))
 
@@ -267,6 +272,14 @@ def submit_card(
         status = "overclaim"
     if status not in ("gated", "ungrounded"):
         flags.append(f"pattern check failed: {pc.reason}")
+    # The connector has no second model, so the only strength check is lexical: it asks
+    # whether each strong word appears SOMEWHERE in the union of the quotes, with no
+    # relation to the claim. Citing one unrelated quote that happens to contain the word
+    # satisfies it. Say so on the card rather than let a word-level pass read as support.
+    used = strong_words_in(filtered.pattern)
+    if used:
+        flags.append(f"strong language ({', '.join(used)}) with no semantic check - "
+                     "word-matching only; your verdict decides whether the sources carry it")
     flags.append(AWAITING_HUMAN)
 
     convergence = graph.card_convergence(conn, filtered.pattern, topic_keys=tks) if graph.findings_count(conn) else None
@@ -281,7 +294,9 @@ def submit_card(
         evidence_band=band,
         why_seeing_this=why,
         flags=flags,
-        dedupe_key=dedupe_key(filtered.pattern, sorted(support)),
+        # Post-gate species, as the CLI path uses: keying on what the caller submitted let
+        # one deleted quote change the key and fork a duplicate card past the dedupe check.
+        dedupe_key=dedupe_key(filtered.pattern, sorted({s.species_key for s in filtered.species_support})),
         next_action="desk_check" if status == "gated" else "none",
         status=status,
         pattern_check=pc,
@@ -299,6 +314,14 @@ def submit_card(
         {**f, "why": _GATE_REASONS.get(f["reason"], f["reason"]), "url": PUBMED.format(f["pmid"])}
         for f in summary.failed
     ]
+    # The gate nulls a `nearest_prior_pmid` that is not in the corpus, but silently: the
+    # caller could tell the user "the nearest prior work is PMID 7777777" and nothing in
+    # the result would contradict it.
+    if nearest_prior_pmid and filtered.nearest_prior_pmid is None:
+        out["nearest_prior_dropped"] = {
+            "pmid": nearest_prior_pmid,
+            "why": _GATE_REASONS["pmid_not_in_corpus"],
+        }
     if duplicates:
         out["duplicates_dropped"] = duplicates
         out["duplicates_note"] = (f"{duplicates} evidence item(s) repeated a quote already cited "
@@ -310,6 +333,12 @@ def submit_card(
 
 
 AWAITING_HUMAN = "awaiting independent human check"
+
+
+def strong_words_in(pattern: str) -> list[str]:
+    """Strong or causal words the pattern uses, whatever the quotes contain."""
+    low = f" {(pattern or '').lower()} "
+    return [w for w in config.STRONG_WORDS if re.search(rf"\b{re.escape(w)}\b", low)]
 
 _GATE_REASONS = {
     "pmid_not_in_corpus": "that PMID is not in Cora's corpus, so the quote could not be checked at all",
@@ -331,9 +360,6 @@ def human_check(conn, card_id: str, supported: str, strength: str, note: str = "
     (and push the check out of the conversation where it will simply not happen), Cora
     records which it was and says so on the card and in the export.
     """
-    card = ledger.get(conn, card_id)
-    if card is None:
-        raise ConnectorError(f"no card {card_id}")
     if supported not in HUMAN_SUPPORTED:
         raise ConnectorError(f"supported must be one of {', '.join(HUMAN_SUPPORTED)}")
     if strength not in HUMAN_STRENGTH:
@@ -341,14 +367,31 @@ def human_check(conn, card_id: str, supported: str, strength: str, note: str = "
     if via not in ("cli", "connector"):
         raise ConnectorError("via must be 'cli' or 'connector'")
     passed = supported in ("yes", "partial") and strength != "stronger"
-    db.log_human_check(conn, card_id, supported, strength, passed, note, via=via)
-    card.flags = [f for f in card.flags if f != AWAITING_HUMAN]
-    how = "typed by you" if via == "cli" else "relayed by the assistant"
-    card.flags.append(f"human check: supported={supported} strength={strength} ({how})")
-    if not passed:
-        card.status = "overclaim" if strength == "stronger" else "unsupported"
-        card.next_action = "none"
-    ledger.update_card(conn, card)
+
+    # Read, change and write the card in one write transaction. Two clients - a desktop
+    # app and a terminal, say - could otherwise both read the card, and the second write
+    # would silently discard the first verdict: a recorded "stronger" would vanish from
+    # the card while surviving only in the append-only log that nothing reads.
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        card = ledger.get(conn, card_id)
+        if card is None:
+            raise ConnectorError(f"no card {card_id}")
+        db.log_human_check(conn, card_id, supported, strength, passed, note, via=via, commit=False)
+        # The newest verdict replaces the previous one on the card: a card showing both
+        # "supported=no" and "supported=yes" tells the reader nothing. Every verdict is
+        # kept in `human_check`, so nothing is lost - `db.human_checks` has the history.
+        card.flags = [f for f in card.flags
+                      if f != AWAITING_HUMAN and not f.startswith("human check: ")]
+        how = "typed by you" if via == "cli" else "relayed by the assistant"
+        card.flags.append(f"human check: supported={supported} strength={strength} ({how})")
+        card.status = _status_after_check(card, supported, strength, passed)
+        card.next_action = "desk_check" if card.status == "gated" else "none"
+        ledger.update_card(conn, card, commit=False)
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
     return {
         "card_id": card_id,
         "recorded": {"supported": supported, "strength": strength, "passed": passed,
@@ -360,6 +403,20 @@ def human_check(conn, card_id: str, supported: str, strength: str, note: str = "
                  "verdict you pass on is still your assertion; `cora check` at a terminal "
                  "records it as theirs")),
     }
+
+
+def _status_after_check(card, supported: str, strength: str, passed: bool) -> str:
+    """The card's status once a verdict is in.
+
+    A verdict judges the PATTERN against its quotes. It can never overturn the citation
+    gate: a card whose quotes were all deleted has nothing to support any verdict, so
+    `ungrounded` stands whatever anyone says about it.
+    """
+    if card.gate.n_passed == 0:
+        return "ungrounded"
+    if passed:
+        return "gated"
+    return "overclaim" if strength == "stronger" else "unsupported"
 
 
 HUMAN_SUPPORTED = ("yes", "partial", "no")
@@ -449,9 +506,11 @@ def metrics_summary(conn) -> dict:
         "corpus": m["corpus"],
         "cards": m["cards"],
         "gate": g,
-        "fabrication_rate_note": "`by_source` separates first submissions from retries: a "
-                                 "caller that fixes a rejected quote and resubmits would "
-                                 "otherwise flatter the headline rate",
+        "fabrication_rate_note": "`fabrication_rate` counts every quote ever submitted. "
+                                 "`by_source` separates first submissions from retries, and "
+                                 "`fabrication_rate_first_attempts` is derived from it - but "
+                                 "a caller chooses its own query strings, so treat that one "
+                                 "as indicative and the headline as the real number",
         "user": m["user"],
     }
 

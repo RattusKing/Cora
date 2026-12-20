@@ -114,7 +114,13 @@ def test_the_human_check_and_export_round_trip_over_the_wire(db_file):
     before, checked, after = _run(db_file, steps)
     assert any("no independent check" in w for w in before["warnings"])
     assert checked["recorded"]["passed"] is True
-    assert after["warnings"] == [] and "PMID" in after["draft"]
+    # A verdict arriving through the connector was relayed by a model, so it is recorded
+    # as relayed and the export says so. This assertion is the one that would have caught
+    # the adapter forgetting to pass `via` at all, which is how that bug shipped.
+    assert checked["recorded"]["via"] == "connector"
+    assert "cora check" in checked["note"]
+    assert any("relayed by the assistant" in w for w in after["warnings"])
+    assert "PMID" in after["draft"]
 
 
 def test_caller_mistakes_come_back_as_messages_not_crashes(db_file):
@@ -171,6 +177,6 @@ def test_rewording_the_query_does_not_hide_a_retry(db_file):
     by_source = metrics["gate"]["by_source"]
     assert by_source["connector"]["submissions"] == 1, "the second attempt should not count as a first"
     assert by_source["connector_retry"]["submissions"] == 1
-    # the headline rate reflects the first attempt, not the clean retry
-    assert metrics["gate"]["fabrication_rate"] == 1.0
-    assert metrics["gate"]["fabrication_rate_all_attempts"] == 0.5
+    # the headline counts both quotes; the retry split is reported beside it
+    assert metrics["gate"]["fabrication_rate"] == 0.5
+    assert metrics["gate"]["fabrication_rate_first_attempts"] == 1.0
