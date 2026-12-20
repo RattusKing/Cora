@@ -108,8 +108,23 @@ CREATE TABLE IF NOT EXISTS gate_log (
     n_passed   INTEGER NOT NULL,
     n_failed   INTEGER NOT NULL,
     reasons    TEXT,
+    source     TEXT NOT NULL DEFAULT 'cli',
     created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS human_check (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    card_id    TEXT NOT NULL,
+    supported  TEXT NOT NULL,
+    strength   TEXT NOT NULL,
+    passed     INTEGER NOT NULL,
+    note       TEXT,
+    -- How the verdict reached Cora: typed by the person at a terminal ("cli") or relayed
+    -- by their assistant ("connector"). A relayed verdict is still a model assertion, and
+    -- the point of this check is that it is not one, so the difference is recorded.
+    via        TEXT NOT NULL DEFAULT 'cli',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS human_check_card ON human_check(card_id);
 CREATE TABLE IF NOT EXISTS pattern_log (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
     card_id      TEXT,
@@ -186,6 +201,12 @@ def _migrate(conn: sqlite3.Connection) -> None:
     led = {r[1] for r in conn.execute("PRAGMA table_info(ledger)").fetchall()}
     if led and "topics" not in led:
         conn.execute("ALTER TABLE ledger ADD COLUMN topics TEXT")
+    gl = {r[1] for r in conn.execute("PRAGMA table_info(gate_log)").fetchall()}
+    if gl and "source" not in gl:
+        conn.execute("ALTER TABLE gate_log ADD COLUMN source TEXT NOT NULL DEFAULT 'cli'")
+    hc = {r[1] for r in conn.execute("PRAGMA table_info(human_check)").fetchall()}
+    if hc and "via" not in hc:
+        conn.execute("ALTER TABLE human_check ADD COLUMN via TEXT NOT NULL DEFAULT 'cli'")
     # A database written before topics existed holds exactly the aging corpus: label it,
     # so its abstracts, cards and findings stay reachable once topics filter everything.
     if conn.execute("SELECT COUNT(*) AS n FROM docs").fetchone()[0] and not conn.execute(
@@ -234,8 +255,16 @@ def connect(path: str | Path | None = None) -> sqlite3.Connection:
     target = str(path) if path is not None else str(config.DB_PATH)
     if target != ":memory:":
         Path(target).parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(target)
+    conn = sqlite3.connect(target, timeout=30.0)
     conn.row_factory = sqlite3.Row
+    if target != ":memory:":
+        # WAL lets the connector read while `cora setup` or `graph build` is writing, and
+        # the longer busy timeout rides out the write itself instead of raising mid-turn.
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+        except sqlite3.DatabaseError:  # a filesystem that cannot do WAL: keep the default
+            pass
+    conn.execute("PRAGMA busy_timeout=30000")
     conn.executescript(SCHEMA)
     _migrate(conn)
     conn.commit()
@@ -498,12 +527,34 @@ def log_pattern(conn: sqlite3.Connection, card_id: str | None, pc) -> None:
     conn.commit()
 
 
-def log_gate(conn: sqlite3.Connection, card_id: str | None, n_items: int, n_passed: int, reasons: list[str]) -> None:
+def log_gate(conn: sqlite3.Connection, card_id: str | None, n_items: int, n_passed: int, reasons: list[str], source: str = "cli") -> None:
+    """`source` separates where the draft came from: the CLI, the connector, or a connector
+    retry after the gate rejected something. Retries are excluded from the headline
+    fabrication rate, which would otherwise improve just because a caller tried again."""
     conn.execute(
-        "INSERT INTO gate_log (card_id, n_items, n_passed, n_failed, reasons, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-        (card_id, n_items, n_passed, n_items - n_passed, json.dumps(reasons), now_iso()),
+        "INSERT INTO gate_log (card_id, n_items, n_passed, n_failed, reasons, source, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (card_id, n_items, n_passed, n_items - n_passed, json.dumps(reasons), source, now_iso()),
     )
     conn.commit()
+
+
+def log_human_check(conn: sqlite3.Connection, card_id: str, supported: str, strength: str, passed: bool, note: str = "", via: str = "cli", commit: bool = True) -> None:
+    """`commit=False` lets the caller fold this into a wider transaction, so a verdict and
+    the card it changes are written together or not at all."""
+    conn.execute(
+        "INSERT INTO human_check (card_id, supported, strength, passed, note, via, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (card_id, supported, strength, int(passed), note, via, now_iso()),
+    )
+    if commit:
+        conn.commit()
+
+
+def human_checks(conn: sqlite3.Connection, card_id: str | None = None) -> list[dict]:
+    if card_id:
+        rows = conn.execute("SELECT * FROM human_check WHERE card_id = ? ORDER BY id", (card_id,)).fetchall()
+    else:
+        rows = conn.execute("SELECT * FROM human_check ORDER BY id").fetchall()
+    return [dict(r) for r in rows]
 
 
 def log_recheck(conn: sqlite3.Connection, n_new: int, n_gone: int, n_cards_touched: int, n_flags: int, report_json: str) -> None:

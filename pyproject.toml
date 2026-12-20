@@ -17,7 +17,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=7", "httpx>=0.24"]
+dev = ["pytest>=7", "httpx>=0.24", "mcp>=2.0"]
+mcp = ["mcp>=2.0"]  # only needed for `cora connect`
 
 [project.scripts]
 cora = "cora.cli:main"
