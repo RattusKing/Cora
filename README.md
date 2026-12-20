@@ -142,6 +142,11 @@ cora check <card-id> yes equal --note "read the methods; n=6"
 `stronger` means the pattern claims more than its sources do, and demotes the card.
 `export_card` warns while no verdict has been recorded.
 
+Your assistant can also record the verdict for you, but Cora labels it as **relayed by the
+assistant** rather than typed by you — a verdict passed on by a model is still a model's
+assertion, which is the one thing Cora never takes on trust. Both are kept; a later `cora
+check` at a terminal is recorded as yours.
+
 **Honest counting.** When the gate rejects a quote your assistant will fix it and resubmit.
 Counting every attempt would make the fabrication rate *improve* the more often the gate had
 to catch something, so a submission counts as a retry when its query was already used

@@ -318,12 +318,18 @@ _GATE_REASONS = {
 }
 
 
-def human_check(conn, card_id: str, supported: str, strength: str, note: str = "") -> dict:
+def human_check(conn, card_id: str, supported: str, strength: str, note: str = "", via: str = "cli") -> dict:
     """Record the INDEPENDENT check - the one a person does, reading the sources.
 
     The connector has no second model, so this is the only independent check a connector
     card gets. Until it is recorded the card carries the `awaiting independent human check`
     flag and `export_card` says so.
+
+    `via` records how the verdict arrived. A verdict typed at a terminal came from the
+    person; one relayed through their assistant is still, strictly, a model assertion -
+    which is the one thing Cora never takes on trust. Rather than forbid the relayed path
+    (and push the check out of the conversation where it will simply not happen), Cora
+    records which it was and says so on the card and in the export.
     """
     card = ledger.get(conn, card_id)
     if card is None:
@@ -332,19 +338,27 @@ def human_check(conn, card_id: str, supported: str, strength: str, note: str = "
         raise ConnectorError(f"supported must be one of {', '.join(HUMAN_SUPPORTED)}")
     if strength not in HUMAN_STRENGTH:
         raise ConnectorError(f"strength must be one of {', '.join(HUMAN_STRENGTH)}")
+    if via not in ("cli", "connector"):
+        raise ConnectorError("via must be 'cli' or 'connector'")
     passed = supported in ("yes", "partial") and strength != "stronger"
-    db.log_human_check(conn, card_id, supported, strength, passed, note)
+    db.log_human_check(conn, card_id, supported, strength, passed, note, via=via)
     card.flags = [f for f in card.flags if f != AWAITING_HUMAN]
-    card.flags.append(f"human check: supported={supported} strength={strength}")
+    how = "typed by you" if via == "cli" else "relayed by the assistant"
+    card.flags.append(f"human check: supported={supported} strength={strength} ({how})")
     if not passed:
         card.status = "overclaim" if strength == "stronger" else "unsupported"
         card.next_action = "none"
     ledger.update_card(conn, card)
     return {
         "card_id": card_id,
-        "recorded": {"supported": supported, "strength": strength, "passed": passed, "note": note},
+        "recorded": {"supported": supported, "strength": strength, "passed": passed,
+                     "note": note, "via": via},
         "status": card.status,
-        "note": "this verdict is yours, not the model's - it is what makes the card's check independent",
+        "note": ("this verdict is the person's, not the model's - it is what makes the card's "
+                 "check independent" + ("" if via == "cli" else
+                 ". It is recorded as relayed by you rather than typed by them, because a "
+                 "verdict you pass on is still your assertion; `cora check` at a terminal "
+                 "records it as theirs")),
     }
 
 
@@ -375,6 +389,11 @@ def export_card(conn, card_id: str) -> dict:
     if AWAITING_HUMAN in card.flags:
         warnings.append("no independent check has been recorded for this card yet "
                         "(run human_check); it was written and submitted by the same model")
+    else:
+        checks = db.human_checks(conn, card_id)
+        if checks and all(c.get("via") == "connector" for c in checks):
+            warnings.append("the independent check was relayed by the assistant rather than "
+                            "typed by the person (`cora check` records it as theirs)")
     return {"card_id": card_id, "status": card.status, "draft": export_draft(card, docs), "warnings": warnings}
 
 

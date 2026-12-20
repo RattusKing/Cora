@@ -136,7 +136,9 @@ def build_server(db_path: str | None = None, name: str = "cora"):
         description="Record the HUMAN's independent verdict on a card after they have read "
                     "the sources. Ask the person - do not answer from your own reading, "
                     "which is what the card is already based on. supported: yes|partial|no. "
-                    "strength: weaker|equal|stronger (stronger means the pattern overclaims)."
+                    "strength: weaker|equal|stronger (stronger means the pattern overclaims). "
+                    "A verdict sent this way is recorded as relayed by you, not typed by "
+                    "them; tell them `cora check` at a terminal records it as theirs."
     )
     def human_check(card_id: str, supported: str, strength: str, note: str = "") -> dict:
         return run(connect.human_check, card_id=card_id, supported=supported,

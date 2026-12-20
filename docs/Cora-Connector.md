@@ -53,6 +53,14 @@ say so to the user, because Cora counted it.
 
 ## Two things this design had to get right
 
+**A relayed verdict is labelled, not forbidden.** The connector's `human_check` lets the
+assistant record the person's verdict, which is convenient and also, strictly, a model
+assertion — the one thing Cora never takes on trust. Forbidding it would push the check out
+of the conversation, where it would simply not happen; so Cora records *how* the verdict
+arrived (`via`: `cli` or `connector`), says so on the card, and warns on export when the
+only check was relayed. Every verdict is kept, so a later `cora check` at a terminal
+overrides without erasing.
+
 **The independent check cannot be the same model.** A connector has no second model to judge
 the pattern, and asking the drafting model to grade its own work is worth nothing. So every
 connector card is flagged `awaiting independent human check`, `export_card` warns while that

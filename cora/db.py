@@ -118,6 +118,10 @@ CREATE TABLE IF NOT EXISTS human_check (
     strength   TEXT NOT NULL,
     passed     INTEGER NOT NULL,
     note       TEXT,
+    -- How the verdict reached Cora: typed by the person at a terminal ("cli") or relayed
+    -- by their assistant ("connector"). A relayed verdict is still a model assertion, and
+    -- the point of this check is that it is not one, so the difference is recorded.
+    via        TEXT NOT NULL DEFAULT 'cli',
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS human_check_card ON human_check(card_id);
@@ -200,6 +204,9 @@ def _migrate(conn: sqlite3.Connection) -> None:
     gl = {r[1] for r in conn.execute("PRAGMA table_info(gate_log)").fetchall()}
     if gl and "source" not in gl:
         conn.execute("ALTER TABLE gate_log ADD COLUMN source TEXT NOT NULL DEFAULT 'cli'")
+    hc = {r[1] for r in conn.execute("PRAGMA table_info(human_check)").fetchall()}
+    if hc and "via" not in hc:
+        conn.execute("ALTER TABLE human_check ADD COLUMN via TEXT NOT NULL DEFAULT 'cli'")
     # A database written before topics existed holds exactly the aging corpus: label it,
     # so its abstracts, cards and findings stay reachable once topics filter everything.
     if conn.execute("SELECT COUNT(*) AS n FROM docs").fetchone()[0] and not conn.execute(
@@ -523,10 +530,10 @@ def log_gate(conn: sqlite3.Connection, card_id: str | None, n_items: int, n_pass
     conn.commit()
 
 
-def log_human_check(conn: sqlite3.Connection, card_id: str, supported: str, strength: str, passed: bool, note: str = "") -> None:
+def log_human_check(conn: sqlite3.Connection, card_id: str, supported: str, strength: str, passed: bool, note: str = "", via: str = "cli") -> None:
     conn.execute(
-        "INSERT INTO human_check (card_id, supported, strength, passed, note, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-        (card_id, supported, strength, int(passed), note, now_iso()),
+        "INSERT INTO human_check (card_id, supported, strength, passed, note, via, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (card_id, supported, strength, int(passed), note, via, now_iso()),
     )
     conn.commit()
 

@@ -304,3 +304,37 @@ def test_the_human_lever_note_cannot_be_overwritten(conn):
 def test_a_nearest_prior_pmid_outside_the_corpus_is_dropped(conn):
     out = _submit(conn, nearest_prior_pmid="7777777")
     assert ledger.get(conn, out["id"]).draft.nearest_prior_pmid is None
+
+
+def test_a_relayed_verdict_is_recorded_as_relayed(conn):
+    """A verdict the model passes on is still the model's assertion. Cora does not forbid
+    that path - the check would simply not happen - but it records which it was."""
+    typed = _submit(conn, query="typed", evidence=[{"pmid": "1000001", "quote": GOOD},
+                                                   {"pmid": "1000002", "quote": GOOD2}])
+    relayed = _submit(conn, query="relayed", evidence=[{"pmid": "1000001", "quote": GOOD},
+                                                       {"pmid": "1000002", "quote": GOOD2}])
+
+    connect.human_check(conn, typed["id"], "yes", "equal")                      # CLI default
+    connect.human_check(conn, relayed["id"], "yes", "equal", via="connector")
+
+    assert db.human_checks(conn, typed["id"])[0]["via"] == "cli"
+    assert db.human_checks(conn, relayed["id"])[0]["via"] == "connector"
+    assert any("typed by you" in f for f in ledger.get(conn, typed["id"]).flags)
+    assert any("relayed by the assistant" in f for f in ledger.get(conn, relayed["id"]).flags)
+
+    assert connect.export_card(conn, typed["id"])["warnings"] == []
+    warnings = connect.export_card(conn, relayed["id"])["warnings"]
+    assert any("relayed by the assistant rather than typed" in w for w in warnings)
+
+    with pytest.raises(connect.ConnectorError):
+        connect.human_check(conn, typed["id"], "yes", "equal", via="somewhere else")
+
+
+def test_a_typed_verdict_after_a_relayed_one_clears_the_warning(conn):
+    """The person can always override: a later verdict typed at a terminal is theirs."""
+    card = _submit(conn, evidence=[{"pmid": "1000001", "quote": GOOD}, {"pmid": "1000002", "quote": GOOD2}])
+    connect.human_check(conn, card["id"], "yes", "equal", via="connector")
+    assert connect.export_card(conn, card["id"])["warnings"]
+    connect.human_check(conn, card["id"], "no", "stronger", via="cli")
+    assert len(db.human_checks(conn, card["id"])) == 2  # both verdicts kept, never overwritten
+    assert ledger.get(conn, card["id"]).status == "overclaim"
