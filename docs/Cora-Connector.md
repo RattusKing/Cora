@@ -90,6 +90,16 @@ Thirteen tools: `corpus_status`, `search_corpus`, `submit_card`, `list_cards`, `
 `run_recheck`, `metrics_summary`. A test asserts every handler is wired, so a new one cannot
 be forgotten.
 
+## Checked, beyond the tests
+
+- An adversarial pass on the real 662-abstract aging corpus: paraphrase, stitched halves,
+  one swapped word, a stripped hedge, real text under the wrong PMID and an invented PMID
+  were all rejected; a verbatim quote passed.
+- Eight connector writers in parallel against one database: all eight cards and all eight
+  human checks stored, no lock errors. Each tool call takes its own short-lived connection.
+- Driven end to end as a real MCP client over stdio, which is the only way the two SDK
+  renames would have been caught before a user hit them.
+
 ## What this does not do
 
 - **No drafting quality guarantee.** Different assistants will write different cards. The
