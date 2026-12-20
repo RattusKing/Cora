@@ -28,6 +28,17 @@ def insert(conn, card: Card) -> Card:
     return card
 
 
+def update_card(conn, card: Card) -> Card:
+    """Persist an edited card. Used when a human check changes its status and flags; the
+    gate summary and evidence are never rewritten this way."""
+    conn.execute(
+        "UPDATE ledger SET card_json = ?, state = ? WHERE id = ?",
+        (card.model_dump_json(), card.status, card.id),
+    )
+    conn.commit()
+    return card
+
+
 def _row_to_card(row) -> Card:
     return Card.model_validate_json(row["card_json"])
 

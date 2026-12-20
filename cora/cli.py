@@ -544,6 +544,27 @@ def _graph_mechanisms() -> list[str]:
     return list(graph.MECHANISMS)
 
 
+def cmd_connect(args):
+    """Run Cora as an MCP connector, so the user's own AI drafts cards on their own plan."""
+    from . import mcp_server
+
+    mcp_server.main(db_path=getattr(args, "db", None))
+
+
+def cmd_check(args):
+    """Record the independent human verdict on a card."""
+    from . import connect
+
+    conn = _conn(args)
+    try:
+        out = connect.human_check(conn, args.id, args.supported, args.strength, args.note or "")
+    except connect.ConnectorError as e:
+        conn.close()
+        sys.exit(str(e))
+    print(json.dumps(out, indent=1))
+    conn.close()
+
+
 def cmd_serve(args):
     import uvicorn
 
@@ -666,6 +687,18 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--export", help="print one topic as JSON, to share or edit")
     s.add_argument("--remove", nargs="*", help="delete custom topics by key")
     s.set_defaults(fn=cmd_topics)
+
+    s = sub.add_parser("connect", help="run Cora as an MCP connector for your own AI (no API key needed)")
+    s.set_defaults(fn=cmd_connect)
+
+    from .connect import HUMAN_STRENGTH, HUMAN_SUPPORTED
+
+    s = sub.add_parser("check", help="record YOUR independent verdict on a card after reading its sources")
+    s.add_argument("id")
+    s.add_argument("supported", choices=list(HUMAN_SUPPORTED))
+    s.add_argument("strength", choices=list(HUMAN_STRENGTH))
+    s.add_argument("--note")
+    s.set_defaults(fn=cmd_check)
 
     s = sub.add_parser("serve", help="run the web UI")
     s.add_argument("--host", default="127.0.0.1")

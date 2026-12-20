@@ -1,0 +1,107 @@
+# Cora — the connector (v1)
+
+*Written when the connector was built, 2026-12-20. The red-team report
+(`docs/Cora-Red-Team.md`) still wins on any conflict.*
+
+## Why
+
+Cora had been built for four months and used for none of them. The binding constraint was
+never a missing feature: drafting a card needs a model, a model needs an API key, and the
+key never arrived. Meanwhile the whole design rests on one real user using it weekly.
+
+A connector removes the key from the path. Through MCP, the assistant the user already pays
+for does the drafting on their existing plan, and Cora keeps the parts that must not be
+delegated to the thing being checked.
+
+It also fixes a second problem nobody had named: a cloud container gets wiped, and with it
+the ledger, the feedback and the usage metrics. The connector runs on the user's own
+machine against their own `data/cora.db`, so their cards survive.
+
+## The split
+
+| Who | Does what |
+|---|---|
+| The user's AI | Reads abstracts, writes the pattern, the objection, the desk check |
+| Cora | Decides what survives: the citation gate, the status, the evidence band, the species support, the convergence numbers |
+| The user | The independent check — the one verdict neither model may give |
+
+The rule is unchanged from the CLI: **nothing a model asserts is believed**. The connector
+only widens *which* model drafts.
+
+## What a caller cannot do
+
+Tested in `tests/test_connect.py` and, over a real stdio connection, in
+`tests/test_mcp_server.py`:
+
+- **Cite a paper Cora does not hold.** The PMID must be in the local corpus.
+- **Paraphrase, stitch two sentences, alter a word, or strip a hedge.** The quote must be an
+  exact substring of the stored abstract after whitespace normalisation. Whitespace is
+  normalised deliberately, so a quote that survived line wrapping still matches; running the
+  words together does not.
+- **Claim a species.** Species support is read from the corpus for each cited PMID.
+- **Pad the card.** The same quote submitted twice is one piece of evidence; repeating it
+  would otherwise buy an evidence band the card has not earned and clear the two-quote
+  steering rule on a single sentence. Field sizes are bounded, and the human-lever note
+  ("animal data only - no human application") is Cora's line, not the model's.
+- **Set a card's status, band or groundedness.** All computed from what survived.
+- **Pass off a strong claim.** With no second model available, the mechanical strength check
+  runs alone and a pattern using causal words its quotes do not use fails closed.
+
+A caller that tries anyway gets the card back with the offending citation deleted, the
+reason in plain words, and a `next_step_for_you` telling it to re-read the abstract — and to
+say so to the user, because Cora counted it.
+
+## Two things this design had to get right
+
+**The independent check cannot be the same model.** A connector has no second model to judge
+the pattern, and asking the drafting model to grade its own work is worth nothing. So every
+connector card is flagged `awaiting independent human check`, `export_card` warns while that
+flag stands, and `human_check` (or `cora check <id> <supported> <strength>`) records the
+person's verdict. A "no" or a "stronger" demotes the card. This is the smallest honest
+version of the review page sketched in conversation; the page itself is still to build.
+
+**A retry must not flatter the fabrication rate.** When the gate rejects a quote, the caller
+fixes it and resubmits — so counting every submission would make the rate *improve* the more
+often the gate had to catch something.
+
+A submission is counted as a retry when its query was already used in this connector
+session, **or** when it re-cites a paper whose quote the gate has already thrown out here —
+which is what "fix the quote and send it again" actually looks like. Keying on the query
+alone was too easy to slip: a caller that reworded between attempts read as a first attempt
+every time.
+
+It is still a heuristic over one session, so `metrics` does not ask anyone to take it on
+faith: the headline rate is over first attempts, `fabrication_rate_all_attempts` sits beside
+it, and `gate.by_source` shows the split. Cheap to get right now, impossible to reconstruct
+later.
+
+## Shape
+
+`cora/connect.py` holds every rule and has **no MCP dependency**, so the rules are tested
+without a server. `cora/mcp_server.py` is a thin adapter that declares the tools and hands
+arguments over; the SDK is imported lazily, so `import cora` never needs it.
+
+That split earned itself twice while being built: the MCP SDK renamed `FastMCP` to
+`MCPServer` and `serverInfo` to `server_info` between versions, and both breaks landed in
+the adapter and its wire test, not in the rules.
+
+Thirteen tools: `corpus_status`, `search_corpus`, `submit_card`, `list_cards`, `show_card`,
+`human_check`, `record_feedback`, `export_card`, `list_topics`, `set_topics`, `convergence`,
+`run_recheck`, `metrics_summary`. A test asserts every handler is wired, so a new one cannot
+be forgotten.
+
+## What this does not do
+
+- **No drafting quality guarantee.** Different assistants will write different cards. The
+  gate is identical for all of them; the prose is not.
+- **Only what passes through Cora is checked.** An assistant can still say unchecked things
+  in chat. The stored card is the copy to trust, not the conversation.
+- **No autonomy.** The connector acts when called. The weekly re-check still needs no model
+  and can run from cron; drafting overnight would still need a key.
+- **No review page yet.** `human_check` records a verdict; it does not yet *show* the quotes
+  in context with their links for the person to read. That is the next piece.
+
+## Standing rule
+
+Unchanged: **no new spec until the previous phase has been used.** The connector exists to
+make that use possible, not to add to what is waiting to be used.

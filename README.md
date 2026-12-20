@@ -3,6 +3,8 @@
 [![tests](https://github.com/RattusKing/Cora/actions/workflows/tests.yml/badge.svg)](https://github.com/RattusKing/Cora/actions/workflows/tests.yml)
 
 **A citation-gated hypothesis-card tool for comparative biology and human medicine.**
+*Use it from the command line, from a web page, or as a connector inside the AI assistant
+you already have — the citation gate is the same in all three.*
 
 Cora points at one research question at a time — a **topic** — and drafts one *hypothesis
 card* at a time from real PubMed abstracts about the animals that solved it, then checks the
@@ -57,14 +59,15 @@ health; Cora is not a tool for making anything more dangerous.
 
 | Piece | State |
 |---|---|
-| Design trail (`docs/`) | Feasibility study, architecture, Phase 1–4 specs, a four-angle red-team whose corrections are folded into every spec (marked `[RT]`), and `Cora-Topics.md` for the topic-pack design |
+| Design trail (`docs/`) | Feasibility study, architecture, Phase 1–4 specs, a four-angle red-team whose corrections are folded into every spec (marked `[RT]`), `Cora-Topics.md` for the topic-pack design and `Cora-Connector.md` for the connector |
 | P0.5 build | Done and merged: ingest, mechanical gate, cards, ledger, metrics, CLI, web UI, eval harness |
 | Phase 1, first item | Done and merged: the pattern-line gate (mechanical check + independent judge + one rewrite) and `cora label` |
 | Weekly re-check | Done: `cora recheck` fetches only new abstracts, flags retracted or corrected sources that live cards cite, and reports what changed per card. No model calls |
 | Full panel + AnAge | Done: all eight aging species are that topic's panel; `cora anage` loads the AnAge table (4,645 species) and `cora species` shows each panel species' maximum longevity with its data quality, sample size and specimen origin, body mass, and a naive longevity quotient. AnAge covers lifespan only, so it backs the `aging` topic; the other topics have no trait table yet and say so |
 | Topic packs | Done: five built-in topics (aging, regeneration, cancer resistance, low-oxygen tolerance, hibernation) plus custom topics. One PubMed query per (topic, species) pair; abstracts, cards, findings and convergence are all scoped to the topics you enable; `cora topics` picks them; a pre-topics database is migrated to `aging` without re-downloading anything |
 | Graph-lite convergence | Done: `cora graph build` turns every abstract into gate-verified **findings** (species × mechanism × tier × direction, verbatim quote, primary vs review); `cora graph converge` ranks mechanisms by independent lineages with a **permutation p-value**; cards carry computed convergence for the mechanisms their pattern names. First real run: broad mechanisms reach all five lineages but **none beats the null**, which is the honest answer for lexicon matches over abstracts |
-| Tests | 142 passing on Python 3.10–3.13; no network, no credentials. GitHub Actions runs them on every pull request and every push to `main` |
+| Connector (MCP) | Done: `cora connect` exposes Cora as an MCP server, so the assistant you already pay for drafts the cards and Cora still decides what survives. 13 tools; runs on your machine against your own database. Every connector card is flagged until *you* record an independent verdict (`cora check`), because the drafting model cannot grade its own work. Retried submissions are counted separately so a rejected citation cannot flatter the fabrication rate. Design note: `docs/Cora-Connector.md` |
+| Tests | 167 passing on Python 3.10–3.13; no network, no credentials. GitHub Actions runs them on every pull request and every push to `main` |
 | One-command setup | `cora setup` picks topics on first run, then runs PubMed ingest, AnAge, graph build and a canary check, reports each step, and is safe to re-run. Re-run: about 1 second |
 | Real-data checks | November 2026, all five topics against live PubMed: **6,553 unique abstracts** over 34 topic/species pairs (aging 662, regeneration 3,593, hibernation 1,535, low-oxygen 558, cancer resistance 422; a paper two topics both find is stored once), **34,732 findings with 0 dropped by the gate**, canaries 96 of 96 known-bad caught and 20 of 20 known-good passed. A fresh **aging-only** install reproduces at 662 abstracts / 1,717 findings, 0 dropped, canaries 95 of 95 — and still **no mechanism beats the null** (lowest permutation p = 0.49). (Findings are per paper *and* species, so the same topic yields more of them inside a multi-topic corpus, where a paper can carry species links from another topic's panel; the aging-only figure is the reproducible one.) A fresh single-topic install takes about 3 minutes of PubMed fetching; a re-run about 1 second. Reviewing the new lexicons on those abstracts found and fixed two real bugs (below). AnAge 4,645 rows. Mock cards gate cleanly in every topic |
 | Lexicon review (the new topics) | Sampling real findings for all 19 new mechanism keys found two defects, both fixed: (1) a negation in **one clause** marked the whole sentence negative — "AMPK increased in adipose tissue, *but* not in liver" was recorded as a negative result for adipose tissue; tier and direction are now read from the clauses that name the mechanism, which cut mixed-sentence negatives from 45% to 27% of all negatives, the remainder being genuine; (2) a bare "nitrogen balance" pattern matched brain glutamine metabolism, not muscle sparing. The four new lexicons stay **beta** until they have been used |
@@ -91,10 +94,104 @@ cora setup                       # everything a fresh install needs, in one step
 That's the whole install. Then:
 
 ```bash
+cora connect                     # use Cora from your own AI assistant - no API key (see below)
 cora ask "DNA repair and extreme lifespan"          # needs model credentials (see below)
 cora ask "DNA repair and extreme lifespan" --mock   # no credentials: deterministic drafter + judge
 cora serve                       # web UI at http://127.0.0.1:8000
 ```
+
+## Use it from your own assistant (no API key)
+
+Drafting a card needs a model, and a model needs credentials. `cora connect` turns that
+around: Cora becomes an **MCP connector**, your own assistant does the drafting on the plan
+you already pay for, and Cora keeps the parts that must not be delegated to the thing being
+checked — the citation gate, the status, the evidence band, the species support.
+
+It runs on your machine against your own `data/cora.db`, so your cards persist.
+
+```bash
+pip install -e ".[dev]"   # the connector's SDK is included; `.[mcp]` installs just it
+cora setup                # pick your topics and fetch the abstracts
+cora connect              # speaks MCP over stdio - your assistant starts this for you
+```
+
+Thirteen tools: `search_corpus`, `submit_card`, `list_cards`, `show_card`, `human_check`,
+`record_feedback`, `export_card`, `list_topics`, `set_topics`, `convergence`, `run_recheck`,
+`corpus_status`, `metrics_summary`.
+
+**What your assistant cannot do**, however it is asked:
+
+| It tries to | Cora does |
+|---|---|
+| Cite a paper not in the corpus | Deletes the citation, counts it |
+| Paraphrase, stitch, alter a word, strip a hedge | Deletes it — the quote must be exact |
+| Claim a species | Reads species from the corpus for each cited PMID |
+| Set the card's status or evidence band | Computes both from what survived |
+| Write a causal claim its quotes do not support | Flags it and fails the card closed |
+| Pad the card by repeating one quote | Counts it once — the band must be earned |
+
+**The independent check is yours.** A connector has no second model, and the drafting model
+cannot grade its own work — so every card is flagged `awaiting independent human check`
+until you read the sources and record a verdict:
+
+```bash
+cora check <card-id> yes equal --note "read the methods; n=6"
+#           supported: yes|partial|no   strength: weaker|equal|stronger
+```
+
+`stronger` means the pattern claims more than its sources do, and demotes the card.
+`export_card` warns while no verdict has been recorded.
+
+**Honest counting.** When the gate rejects a quote your assistant will fix it and resubmit.
+Counting every attempt would make the fabrication rate *improve* the more often the gate had
+to catch something, so a submission counts as a retry when its query was already used
+in the session *or* when it re-cites a paper the gate already rejected. It is a heuristic,
+so `cora metrics` shows the split (`gate.by_source`) and the all-attempts rate beside the
+headline rather than asking you to trust one number.
+
+### Wiring it up
+
+First find the absolute path to the installed script — **this is the step that usually goes
+wrong**, because activating a virtualenv in your terminal does not carry into a GUI app, and
+a bare `cora` may not resolve:
+
+```bash
+which cora          # macOS / Linux, e.g. /home/you/Cora/.venv/bin/cora
+where cora          # Windows, e.g. C:\Users\you\Cora\.venv\Scripts\cora.exe
+```
+
+**Claude Code:**
+
+```bash
+claude mcp add --transport stdio cora -- /absolute/path/to/cora connect
+claude mcp add --transport stdio --scope user cora -- /absolute/path/to/cora connect   # all projects
+claude mcp list        # check it registered
+claude mcp remove cora
+```
+
+**Claude Desktop** — Settings → Developer → Edit Config, which opens
+`claude_desktop_config.json` (macOS `~/Library/Application Support/Claude/`, Windows
+`%APPDATA%\Claude\`, Linux `~/.config/Claude/`):
+
+```json
+{
+  "mcpServers": {
+    "cora": {
+      "command": "/absolute/path/to/cora",
+      "args": ["connect"]
+    }
+  }
+}
+```
+
+Quit and reopen the app afterwards; on Windows escape the backslashes
+(`"C:\\Users\\you\\...\\cora.exe"`). Then ask it something like *"ask Cora what it has
+on DNA repair and extreme lifespan, then draft a card"*.
+
+Troubleshooting: run `/absolute/path/to/cora connect` in a terminal first — it should start
+and sit waiting on stdin, which is correct for a stdio server. If the app still will not
+connect, its logs carry the server's stderr (macOS `~/Library/Logs/Claude/mcp*.log`,
+Windows `%APPDATA%\Claude\logs`). Moving or recreating the virtualenv breaks the path.
 
 Every command:
 
@@ -124,6 +221,8 @@ cora export <id>                 # citation-complete paragraph  ->  "a card that
 cora metrics                     # corpus, gate, pattern-check and user metrics
 cora checkin yes                 # weekly: did Cora tell you something you used?
 cora serve                       # web UI at http://127.0.0.1:8000
+cora connect                     # run as an MCP connector for your own assistant (no API key)
+cora check <id> yes equal        # YOUR independent verdict on a card: supported, strength
 cora evalset --n 150             # unlabeled verifier-gold candidates (hard negatives included)
 cora label                       # blind-label them; saves after every answer; resumable
 cora label --score-judge         # the judge's precision / recall / false-negative rate
