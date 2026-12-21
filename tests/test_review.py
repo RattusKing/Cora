@@ -262,3 +262,125 @@ def test_a_very_long_abstract_is_handled(conn):
     doc = {"pmid": "1", "abstract": ("filler sentence number one. " * 2000) + base, "title": ""}
     ctx = review.quote_in_context(base, doc)
     assert ctx["highlighted"] and ctx["quote"] == base and len(ctx["before"]) > 50000
+
+
+# --- what a review of this page found, kept from coming back -------------------------
+
+def test_casefold_expansion_does_not_break_the_offsets(conn):
+    """`str.casefold()` LENGTHENS some text - German ß folds to ss, Turkish İ to i̇ - so a
+    position in the folded text is not a position in the original. Indexing one by the
+    other raised IndexError, and a single ß in an abstract took the whole review queue
+    offline: the page always opens the first card and could not skip past it."""
+    cases = [
+        ("\u00df at the start",
+         "Institut fur Zoologie, Stra\u00dfe 14. We conclude that torpor depth is set by temperature.",
+         "We conclude that torpor depth is set by temperature."),
+        ("minimal", "\u00df " + "x" * 30, "x" * 30),
+        ("Turkish dotted I",
+         "\u0130STANBUL study. We conclude that torpor depth is set by temperature.",
+         "We conclude that torpor depth is set by temperature."),
+        ("\u00df inside the quote",
+         "Intro here. The Stra\u00dfe cohort showed reduced torpor depth across the season.",
+         "The Stra\u00dfe cohort showed reduced torpor depth across the season."),
+        ("\u00df in the quote, upper-cased",
+         "Intro here. The Stra\u00dfe cohort showed reduced torpor depth across the season.",
+         "THE STRASSE COHORT SHOWED REDUCED TORPOR DEPTH ACROSS THE SEASON."),
+    ]
+    for name, text, quote in cases:
+        assert check_item(EvidenceItem(pmid="1", quote=quote), {"1": {"abstract": text, "title": ""}}) is None, name
+        span = review.locate(quote, text)   # must not raise
+        assert span is not None, f"{name}: lost the highlight"
+        assert normalize(text[span[0]:span[1]]).casefold() == normalize(quote).casefold(), name
+
+
+def test_a_quote_ending_mid_expansion_is_refused_quickly(conn):
+    """"½" normalises to "1⁄2"; a quote ending at that "1" cannot be marked exactly. The
+    first version walked the rest of the abstract re-normalising a growing prefix - 20
+    seconds on a 12k abstract, and the drafting model chooses the quote."""
+    import time
+
+    for size in (3000, 50000):
+        text = "The response rate in this cohort was \u00bd and more. " + ("filler words here. " * (size // 19))
+        quote = "The response rate in this cohort was 1"
+        start = time.perf_counter()
+        assert review.locate(quote, text) is None      # refused, not guessed
+        assert time.perf_counter() - start < 1.0, f"{size} chars took too long"
+
+
+def test_normalisation_follows_the_gate_step_for_step(conn):
+    """The gate applies NFKC and THEN the punctuation map. Doing it the other way round
+    diverged on characters whose NFKC output is itself mapped - U+207B, the minus in
+    "10⁻⁹ M" - and the mismatch cost that paper every highlight it had."""
+    for text, quote in [
+        ("Concentrations of 10\u207b\u2079 M were used throughout the experiment here.",
+         "Concentrations of 10-9 M were used throughout the experiment here."),
+        ("Lifespan was 20\u201330 years in captivity for these animals overall.",
+         "Lifespan was 20-30 years in captivity for these animals overall."),
+    ]:
+        assert check_item(EvidenceItem(pmid="1", quote=quote), {"1": {"abstract": text, "title": ""}}) is None
+        span = review.locate(quote, text)
+        assert span and normalize(text[span[0]:span[1]]).casefold() == normalize(quote).casefold()
+
+
+def test_a_missing_paper_is_not_blamed_on_the_quote(conn):
+    """When a paper leaves the corpus the quote is still the one Cora verified. Saying
+    "treat the quote with suspicion" beside an empty box points at the wrong culprit."""
+    ctx = review.quote_in_context(GOOD, {})
+    assert ctx["found_in"] == "paper_missing" and ctx["highlighted"] is False
+    assert ctx["quote"] == GOOD                       # the reviewer can still read it
+    assert "no longer in Cora's corpus" in ctx["note"] and "verified when the card was made" in ctx["note"]
+
+
+def test_a_title_quote_still_shows_the_abstract(conn):
+    """The case most in need of context was the one shown without any."""
+    doc = {"pmid": "1", "title": "Hyaluronan contributes to cancer resistance in the naked mole-rat",
+           "abstract": "A long abstract body that the reviewer needs in order to judge the title."}
+    ctx = review.quote_in_context("Hyaluronan contributes to cancer resistance", doc)
+    assert ctx["found_in"] == "title" and ctx["highlighted"]
+    assert ctx["abstract"] == doc["abstract"]
+    assert "the abstract is below" in ctx["note"]
+
+
+def test_a_retraction_is_named_however_it_is_flagged(conn):
+    """"pubtype:Retracted Publication" is the flag that means it outright, and it was
+    getting the generic wording because only the part before the colon was matched."""
+    db.upsert_doc(conn, {"pmid": "1000060", "title": "t", "abstract": GOOD + " More.", "retrieved_at": "x",
+                         "pub_types": ["Journal Article"], "flags": ["pubtype:Retracted Publication"]},
+                  "naked_mole_rat", topic_key="aging")
+    conn.commit()
+    card = _submit(conn, evidence=[{"pmid": "1000060", "quote": GOOD}])
+    w = review.card_for_review(conn, card["id"])["evidence"][0]["warnings"]
+    assert any(x["level"] == "high" and "Do not rely on it" in x["text"] for x in w)
+
+
+def test_a_retraction_notice_is_not_called_a_retracted_paper(conn):
+    """RetractionOf means this paper retracts ANOTHER - the opposite relationship."""
+    db.upsert_doc(conn, {"pmid": "1000061", "title": "t", "abstract": GOOD + " More.", "retrieved_at": "x",
+                         "pub_types": ["Journal Article"], "flags": ["RetractionOf:123"]},
+                  "naked_mole_rat", topic_key="aging")
+    conn.commit()
+    card = _submit(conn, evidence=[{"pmid": "1000061", "quote": GOOD}])
+    texts = [x["text"] for x in review.card_for_review(conn, card["id"])["evidence"][0]["warnings"]]
+    assert any("IS a retraction notice for another" in t for t in texts)
+    assert not any("Do not rely on it" in t for t in texts)
+
+
+def test_the_queue_limit_cannot_hide_waiting_cards(conn):
+    """`?limit=0` reported cards waiting and returned none, so the page said the queue
+    was empty while the home page said it was not."""
+    for i in range(3):
+        _submit(conn, query=f"card {i}")
+    for bad in (0, -1):
+        q = review.queue(conn, limit=bad)
+        assert q["n_waiting"] == 3 and len(q["cards"]) >= 1
+    q = review.queue(conn, limit=2)
+    assert q["n_waiting"] == 3 and q["n_shown"] == 2 and len(q["cards"]) == 2
+
+
+def test_a_verdict_records_which_path_it_came_from(conn):
+    card = _submit(conn, evidence=[{"pmid": "1000001", "quote": GOOD}])
+    connect.human_check(conn, card["id"], "yes", "equal", via="web")
+    assert db.human_checks(conn, card["id"])[0]["via"] == "web"
+    assert any("recorded in the review page" in f for f in ledger.get(conn, card["id"]).flags)
+    with pytest.raises(connect.ConnectorError):
+        connect.human_check(conn, card["id"], "yes", "equal", via="telepathy")

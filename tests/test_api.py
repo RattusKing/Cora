@@ -149,9 +149,11 @@ def test_a_card_for_review_carries_its_context(client, db_file):
     assert client.get("/api/review/nosuch").status_code == 404
 
 
-def test_a_verdict_from_the_page_is_recorded_as_the_users_own(client, db_file):
-    """The page runs on the user's machine and they type the verdict themselves, so it is
-    recorded as theirs - unlike one relayed through an assistant."""
+def test_a_verdict_from_the_page_is_recorded_as_coming_from_the_page(client, db_file):
+    """Not as `cli`. The endpoint has no authentication, so anything on the machine could
+    post one - including the assistant that drafted the card, which is exactly the entity
+    the provenance field exists to distinguish. Claiming "typed by the person" here would
+    be an assumption dressed as a check."""
     from cora import db
 
     card = _connector_card(client, db_file)
@@ -159,12 +161,15 @@ def test_a_verdict_from_the_page_is_recorded_as_the_users_own(client, db_file):
                                                         "note": "the next sentence contradicts it"})
     assert r.status_code == 200
     body = r.json()
-    assert body["recorded"]["via"] == "cli" and body["recorded"]["passed"] is False
+    assert body["recorded"]["via"] == "web" and body["recorded"]["passed"] is False
     assert body["status"] == "overclaim"
 
     c = db.connect(str(db_file))
     rows = db.human_checks(c, card["id"])
-    assert rows[0]["via"] == "cli" and rows[0]["note"].startswith("the next sentence")
+    assert rows[0]["via"] == "web" and rows[0]["note"].startswith("the next sentence")
+    # the card says which path it came from, in words
+    from cora import ledger
+    assert any("recorded in the review page" in f for f in ledger.get(c, card["id"]).flags)
     c.close()
     assert client.get("/api/review/queue").json()["n_waiting"] == 0  # left the queue
 

@@ -364,8 +364,8 @@ def human_check(conn, card_id: str, supported: str, strength: str, note: str = "
         raise ConnectorError(f"supported must be one of {', '.join(HUMAN_SUPPORTED)}")
     if strength not in HUMAN_STRENGTH:
         raise ConnectorError(f"strength must be one of {', '.join(HUMAN_STRENGTH)}")
-    if via not in ("cli", "connector"):
-        raise ConnectorError("via must be 'cli' or 'connector'")
+    if via not in VIA:
+        raise ConnectorError(f"via must be one of {', '.join(VIA)}")
     passed = supported in ("yes", "partial") and strength != "stronger"
 
     # Read, change and write the card in one write transaction. Two clients - a desktop
@@ -383,7 +383,7 @@ def human_check(conn, card_id: str, supported: str, strength: str, note: str = "
         # kept in `human_check`, so nothing is lost - `db.human_checks` has the history.
         card.flags = [f for f in card.flags
                       if f != AWAITING_HUMAN and not f.startswith("human check: ")]
-        how = "typed by you" if via == "cli" else "relayed by the assistant"
+        how = VIA_LABEL[via]
         card.flags.append(f"human check: supported={supported} strength={strength} ({how})")
         card.status = _status_after_check(card, supported, strength, passed)
         card.next_action = "desk_check" if card.status == "gated" else "none"
@@ -398,7 +398,7 @@ def human_check(conn, card_id: str, supported: str, strength: str, note: str = "
                      "note": note, "via": via},
         "status": card.status,
         "note": ("this verdict is the person's, not the model's - it is what makes the card's "
-                 "check independent" + ("" if via == "cli" else
+                 "check independent" + ("" if via in ("cli", "web") else
                  ". It is recorded as relayed by you rather than typed by them, because a "
                  "verdict you pass on is still your assertion; `cora check` at a terminal "
                  "records it as theirs")),
@@ -421,6 +421,16 @@ def _status_after_check(card, supported: str, strength: str, passed: bool) -> st
 
 HUMAN_SUPPORTED = ("yes", "partial", "no")
 HUMAN_STRENGTH = ("weaker", "equal", "stronger")
+
+# How a verdict reached Cora. These are not interchangeable and the difference is the
+# whole point of the check, so each is recorded as what it is:
+#   cli       - typed at a terminal by whoever has shell access
+#   web       - posted to the local review page, which has no authentication: any process
+#               on the machine could post one, including the assistant that wrote the card
+#   connector - relayed by that assistant through MCP, i.e. a model's assertion
+VIA = ("cli", "web", "connector")
+VIA_LABEL = {"cli": "typed by you", "web": "recorded in the review page",
+             "connector": "relayed by the assistant"}
 
 
 def record_feedback(conn, card_id: str, verdict: str, reason: str | None = None) -> dict:

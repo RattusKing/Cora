@@ -47,18 +47,43 @@ def _normalize_with_map(s: str) -> tuple[str, list[int]]:
     """
     out: list[str] = []
     src: list[int] = []
-    pending_space = False
+    space_at = -1
     for i, ch in enumerate(s or ""):
-        ch = _MAP.get(ch, ch)
-        piece = unicodedata.normalize("NFKC", ch)
+        # Same order as gate.normalize: NFKC first, THEN the punctuation map. Reversing
+        # them silently diverges on characters whose NFKC output is itself a mapped one -
+        # U+207B (the minus in "10⁻⁹ M", routine in these abstracts) normalises to U+2212,
+        # which _MAP folds to "-". With the order wrong the mapping failed its own
+        # soundness check and the whole paper lost its highlights.
+        piece = "".join(_MAP.get(c, c) for c in unicodedata.normalize("NFKC", ch))
         if _WS.fullmatch(piece) or (piece and piece.isspace()):
-            pending_space = bool(out)  # leading whitespace is dropped, as strip() would
+            if out and space_at < 0:
+                space_at = i  # leading whitespace is dropped, as strip() would
             continue
-        if pending_space:
+        if space_at >= 0:
+            # The collapsed run's own position, not the following character's: two output
+            # characters sharing one source index would look like a normalisation
+            # expansion to the mid-expansion checks in `locate`.
             out.append(" ")
-            src.append(i)
-            pending_space = False
+            src.append(space_at)
+            space_at = -1
         for c in piece:
+            out.append(c)
+            src.append(i)
+    return "".join(out), src
+
+
+def _casefold_with_map(s: str) -> tuple[str, list[int]]:
+    """Casefold, tracking where each output character came from.
+
+    `str.casefold()` can lengthen a string - German `ß` folds to `ss`, `İ` to `i̇` - so an
+    index into the folded text is NOT an index into the original. Folding character by
+    character is exact here (casefolding has no cross-character context, verified over the
+    whole code point range), which gives a map back.
+    """
+    out: list[str] = []
+    src: list[int] = []
+    for i, ch in enumerate(s):
+        for c in ch.casefold():
             out.append(c)
             src.append(i)
     return "".join(out), src
@@ -86,19 +111,43 @@ def locate(quote: str, text: str) -> tuple[int, int] | None:
     needle = normalize(quote).casefold()
     if not needle:
         return None
-    pos = norm_text.casefold().find(needle)
+
+    # Search in casefolded text, but map every index back through BOTH transformations.
+    # Casefolding can lengthen the string, so a position in the folded text is not a
+    # position in the normalised one, which is not a position in the original.
+    folded, fold_src = _casefold_with_map(norm_text)
+    if folded != norm_text.casefold() or len(fold_src) != len(folded):
+        return None
+    pos = folded.find(needle)
     if pos < 0:
         return None
-    start = src[pos]
-    last = src[pos + len(needle) - 1]
-    # `last` is the first character of whatever produced the final normalised character;
-    # walk to the end of that source character's contribution.
-    end = last + 1
-    while end < len(text) and not _normalize_with_map(text[start:end])[0].casefold().endswith(needle[-1:]):
-        end += 1
+    last = pos + len(needle) - 1
+    if last >= len(fold_src):
+        return None
+
+    # A match that begins or ends part-way through one source character's expansion
+    # ("½" normalises to "1⁄2"; a quote ending at that "1") cannot be marked exactly - the
+    # source character carries more text than the quote covers. Refuse rather than
+    # over-reach. These checks are also what makes this O(1) instead of a walk.
+    if _mid_expansion(fold_src, pos, last):
+        return None
+    j_start, j_end = fold_src[pos], fold_src[last]
+    if j_end >= len(src) or _mid_expansion(src, j_start, j_end):
+        return None
+
+    start, end = src[j_start], src[j_end] + 1
+    if not (0 <= start < end <= len(text)):
+        return None
     if normalize(text[start:end]).casefold() != needle:
         return None  # would highlight the wrong span: show none
     return start, end
+
+
+def _mid_expansion(index_map: list[int], first: int, last: int) -> bool:
+    """True if the span [first, last] starts or ends inside one source character's output."""
+    if first > 0 and index_map[first - 1] == index_map[first]:
+        return True
+    return last + 1 < len(index_map) and index_map[last + 1] == index_map[last]
 
 
 def quote_in_context(quote: str, doc: dict) -> dict:
@@ -112,6 +161,18 @@ def quote_in_context(quote: str, doc: dict) -> dict:
     abstract = doc.get("abstract") or ""
     title = doc.get("title") or ""
     pmid = str(doc.get("pmid") or "")
+    if not doc or not abstract:
+        # The paper left the corpus (a re-ingest, a prune). The quote was verified when the
+        # card was made; it is the paper that is missing, so say that rather than cast
+        # doubt on the quote and show an empty box.
+        return {
+            "found_in": "paper_missing",
+            "before": "", "quote": quote, "after": "",
+            "highlighted": False,
+            "note": "This paper is no longer in Cora's corpus, so its abstract cannot be "
+                    "shown. The quote was verified when the card was made. Open it on "
+                    "PubMed to judge it, or re-run `cora setup`.",
+        }
     if check_item(EvidenceItem(pmid=pmid, quote=quote), {pmid: doc}) is not None:
         return {
             "found_in": "unverified",
@@ -139,8 +200,12 @@ def quote_in_context(quote: str, doc: dict) -> dict:
             "quote": title[start:end],
             "after": title[end:],
             "highlighted": True,
+            # The abstract travels too: a title quote is the case most in need of context,
+            # and showing only the title would leave nothing to judge it against.
+            "abstract": abstract,
             "note": "This quote is the paper's title, not a sentence from the abstract. "
-                    "A title states a conclusion without its qualifications.",
+                    "A title states a conclusion without its qualifications - the abstract "
+                    "is below.",
         }
     # The gate verified this quote, so failing to place it means the normalisation could
     # not be mapped back safely. Show the whole abstract and say so, never a guessed span.
@@ -160,8 +225,12 @@ def _paper_warnings(doc: dict) -> list[dict]:
     out: list[dict] = []
     flags = doc.get("flags") or []
     for f in flags:
-        kind = f.split(":")[0].lower()
-        if "retract" in kind:
+        kind = f.lower()  # the whole flag: "pubtype:Retracted Publication" carries the
+                          # word in its second half, and is the one that means it outright
+        if kind.startswith("retractionof"):
+            out.append({"level": "medium", "text": f"This paper IS a retraction notice for another paper ({f}); "
+                                                   "it is not itself retracted. Check which paper it retracts."})
+        elif "retract" in kind:
             out.append({"level": "high", "text": f"This paper is retracted or has a retraction notice ({f}). "
                                                  "Do not rely on it."})
         elif "erratum" in kind:
@@ -298,9 +367,11 @@ def queue(conn, topic_keys: list[str] | None = None, limit: int = 50) -> dict:
     # Oldest first, with the id as a tiebreak: timestamps are only second-resolution, and a
     # queue whose order shuffles between renders makes "skip" behave unpredictably.
     waiting.sort(key=lambda r: (r["card"].created_at, r["card"].id))
+    limit = max(1, min(int(limit), 500))
     return {
         "topics": tks,
         "n_waiting": len(waiting),
+        "n_shown": min(len(waiting), limit),
         "cards": [
             {
                 "id": r["card"].id,

@@ -134,9 +134,23 @@ function renderEmpty(q) {
 
 async function show(id) {
   PICK = {supported:null, strength:null};
-  CARD = await api('/api/review/' + id);
-  const i = QUEUE.findIndex(c => c.id === id);
-  $('#progress').textContent = `${i+1} of ${QUEUE.length} waiting`;
+  try {
+    CARD = await api('/api/review/' + id);
+  } catch (e) {
+    // One unreadable card must not take the whole queue offline: say so and offer the next.
+    CARD = null;
+    const rest = QUEUE.filter(c => c.id !== id);
+    $('#main').innerHTML = `<div class="banner bad"><b>This card could not be loaded.</b>
+        ${esc(e.message)}</div>
+      <div class="bar">${rest.length
+        ? `<button class="primary" onclick="QUEUE = QUEUE.filter(c=>c.id!=='${esc(id)}'); next()">
+            Skip it and review the next (${rest.length} left)</button>`
+        : '<a href="/">Back to all cards</a>'}</div>`;
+    return;
+  }
+  const i = Math.max(0, QUEUE.findIndex(c => c.id === id));
+  $('#progress').textContent = QUEUE.length === 1
+    ? '1 card waiting' : `card ${i+1} of ${QUEUE.length} waiting`;
   render();
   window.scrollTo(0,0);
 }
@@ -152,6 +166,10 @@ function paperBlock(e) {
   const body = ctx.highlighted
     ? `${esc(ctx.before)}<mark>${esc(ctx.quote)}</mark>${esc(ctx.after)}`
     : esc(ctx.after || ctx.quote);
+  // A title quote still needs its abstract to be judged against.
+  const extra = ctx.abstract
+    ? `<div class="meta" style="margin-top:8px">The abstract of the same paper:</div>
+       <div class="abstract">${esc(ctx.abstract)}</div>` : '';
   return `<div class="paper">
     <h3>${esc(e.title || '(no title)')}${badges}</h3>
     <div class="cite">PMID <a href="${esc(e.url)}" target="_blank" rel="noopener">${esc(e.pmid)}</a>
@@ -160,6 +178,7 @@ function paperBlock(e) {
     ${warnings}
     ${ctx.note ? `<div class="note medium">${esc(ctx.note)}</div>` : ''}
     <div class="abstract${ctx.highlighted ? '' : ' unplaced'}">${body}</div>
+    ${extra}
   </div>`;
 }
 
@@ -179,8 +198,12 @@ function questionBlock(q) {
 function render() {
   const c = CARD;
   const sl = c.strong_language || {};
-  const strongBanner = (sl.words && sl.words.length) || !sl.machine_checked
-    ? `<div class="banner warn"><b>No model checked this claim's strength.</b> ${esc(sl.note || '')}</div>` : '';
+  // The headline belongs only to the case it describes: a judged card carrying a strong
+  // word was being told, in bold above the verdict buttons, that nothing had checked it.
+  const strongBanner = !sl.machine_checked
+    ? `<div class="banner warn"><b>No model checked this claim's strength.</b> ${esc(sl.note || '')}</div>`
+    : ((sl.words && sl.words.length)
+        ? `<div class="banner info"><b>This claim uses strong language.</b> ${esc(sl.note || '')}</div>` : '');
   const dropped = (c.deleted_by_the_gate||[]).length
     ? `<details><summary>${c.deleted_by_the_gate.length} citation(s) were deleted by the gate before you saw this</summary>
        ${c.deleted_by_the_gate.map(f => `<div class="dropped">[${esc(f.reason)}] PMID ${esc(f.pmid)}:
@@ -190,7 +213,7 @@ function render() {
   const prev = (c.previous_checks||[]).length
     ? `<div class="banner info">Already recorded:
         ${c.previous_checks.map(p => `${esc(p.created_at.slice(0,10))} — supported=${esc(p.supported)},
-          strength=${esc(p.strength)} (${esc(p.via === 'cli' ? 'typed by you' : 'relayed by the assistant')})`).join('; ')}.
+          strength=${esc(p.strength)} (${esc({cli:'typed at a terminal', web:'recorded in this page', connector:'relayed by the assistant'}[p.via] || p.via)})`).join('; ')}.
         A new verdict replaces it on the card; both are kept.</div>` : '';
   const conv = (c.convergence||[]).slice(0,3).map(cv =>
     `<div class="meta">${esc(cv.label)}: ${cv.n_species} species · ${cv.n_lineages} lineages
@@ -256,7 +279,12 @@ async function save() {
       supported: PICK.supported, strength: PICK.strength, note: ($('#note')||{}).value || ''})});
     QUEUE = QUEUE.filter(c => c.id !== CARD.id);
     BUSY = false;
+    // The keydown handler outlives this render; without clearing the card, Enter would
+    // post the same verdict again - with #note gone, replacing the reviewer's reasoning
+    // with a blank one in the audit trail.
+    CARD = null; PICK = {supported:null, strength:null};
     const kept = res.recorded.passed;
+    $('#progress').textContent = QUEUE.length ? `${QUEUE.length} still waiting` : 'nothing waiting';
     $('#main').innerHTML = `<div class="banner ${kept ? 'good' : 'warn'}">
         <b>Recorded.</b> The card is now <b>${esc(res.status)}</b>${kept ? '' : ' — it will not export clean'}.
         Your verdict is stored as yours, not the model's.</div>
@@ -267,9 +295,13 @@ async function save() {
 
 function next() { QUEUE.length ? show(QUEUE[0].id) : (window.location.href = '/'); }
 function skip() {
+  if (QUEUE.length < 2) {   // skipping the only card does not make the queue empty
+    $('#err').textContent = 'This is the only card waiting, so there is nothing to skip to.';
+    return;
+  }
   const i = QUEUE.findIndex(c => c.id === CARD.id);
   QUEUE.push(QUEUE.splice(i,1)[0]);
-  QUEUE.length > 1 ? show(QUEUE[0].id) : renderEmpty({topics: CARD.topics});
+  show(QUEUE[0].id);
 }
 
 document.addEventListener('keydown', ev => {

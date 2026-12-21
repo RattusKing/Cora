@@ -229,12 +229,18 @@ def create_app(db_path: str | None = None, recheck_runner=None) -> FastAPI:
 
     @app.post("/api/review/{card_id}")
     def review_verdict(card_id: str, body: CheckBody):
-        """The user's own verdict, typed on their own machine: recorded as theirs."""
+        """A verdict from the review page.
+
+        Recorded as `web`, not `cli`: this endpoint has no authentication, so anything
+        running on the machine could post one - including the assistant that drafted the
+        card, which is the entity the provenance field exists to distinguish. `cora check`
+        at a terminal is the one that records a verdict as typed by the person.
+        """
         from . import connect
 
         c = conn()
         try:
-            return connect.human_check(c, card_id, body.supported, body.strength, body.note or "", via="cli")
+            return connect.human_check(c, card_id, body.supported, body.strength, body.note or "", via="web")
         except connect.ConnectorError as e:
             raise HTTPException(status_code=400, detail=str(e)) from None
         finally:
