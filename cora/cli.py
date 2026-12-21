@@ -544,6 +544,36 @@ def _graph_mechanisms() -> list[str]:
     return list(graph.MECHANISMS)
 
 
+def cmd_review(args):
+    """Read a card's quotes in their own context, so the verdict is an informed one."""
+    from . import review
+
+    conn = _conn(args)
+    if args.id:
+        try:
+            card = review.card_for_review(conn, args.id)
+        except KeyError:
+            conn.close()
+            sys.exit(f"no card {args.id}")
+        print(review.render_card(card, colour=sys.stdout.isatty()))
+        conn.close()
+        return
+    q = review.queue(conn, topic_keys=args.topic)
+    if not q["cards"]:
+        print(f"nothing waiting for a verdict in {', '.join(q['topics'])}.")
+        print("Cards drafted through `cora connect` appear here until you have judged them.")
+        conn.close()
+        return
+    print(f"{q['n_waiting']} card(s) waiting for your verdict in {', '.join(q['topics'])}:\n")
+    for c in q["cards"]:
+        mark = " !" if c["strong_language"] else "  "
+        print(f" {c['id']}{mark} {c['pattern'][:78]}")
+        print(f"            {c['created_at'][:10]} · {c['n_quotes']} quote(s) · {c['band']}")
+    print("\n  cora review <id>     read one in full, with each quote in its abstract")
+    print("  cora serve           the same thing as a page, at /review")
+    conn.close()
+
+
 def cmd_connect(args):
     """Run Cora as an MCP connector, so the user's own AI drafts cards on their own plan."""
     from . import mcp_server
@@ -687,6 +717,10 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--export", help="print one topic as JSON, to share or edit")
     s.add_argument("--remove", nargs="*", help="delete custom topics by key")
     s.set_defaults(fn=cmd_topics)
+
+    s = topic_arg(sub.add_parser("review", help="cards waiting for YOUR verdict; with an id, the card in full with every quote in context"))
+    s.add_argument("id", nargs="?")
+    s.set_defaults(fn=cmd_review)
 
     s = sub.add_parser("connect", help="run Cora as an MCP connector for your own AI (no API key needed)")
     s.set_defaults(fn=cmd_connect)

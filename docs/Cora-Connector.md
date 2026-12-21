@@ -130,8 +130,31 @@ be forgotten.
   in chat. The stored card is the copy to trust, not the conversation.
 - **No autonomy.** The connector acts when called. The weekly re-check still needs no model
   and can run from cron; drafting overnight would still need a key.
-- **No review page yet.** `human_check` records a verdict; it does not yet *show* the quotes
-  in context with their links for the person to read. That is the next piece.
+- **The review page exists now** (`/review`, or `cora review` in a terminal): each quote is
+  highlighted inside its own abstract so the context is visible, with the paper's type,
+  flags and age beside it. See the note below on why the highlight is tied to the gate.
+
+## The review page
+
+The gate proves a quote's words are in the paper. It cannot tell whether they mean what the
+card implies, and a sentence lifted out of its paragraph can be word-perfect and still
+misleading - the first card built while testing this page claimed DNA repair underlies
+extreme lifespan, quoting a sentence whose *next* sentence said measurements "have not
+substantiated such a relationship". Only a reader sees that.
+
+So the page shows each quote **inside its own abstract**, plus what changes a quote's worth:
+review versus primary study, retraction and erratum flags, the paper's age, whether the
+quote came from the title, and what the gate deleted before the card was shown.
+
+**The highlight is tied to the gate, not to a second search.** The gate compares text that
+has been NFKC-normalised, punctuation-folded, whitespace-collapsed and casefolded, so a
+quote rarely appears literally in the stored abstract. `review.locate` maps the match back
+to real offsets, *verifies* the mapping, and refuses rather than guess: per-character
+normalisation cannot always reproduce NFKC over a whole string (combining marks compose
+across characters), and a wrong highlight would be worse than none - it would show the
+reader something Cora never checked. Where it cannot be placed, the whole abstract is shown
+with a note. Measured on the real 662-abstract corpus: 1,730 of 1,730 quotes highlighted
+exactly, none wrong.
 
 ## Standing rule
 

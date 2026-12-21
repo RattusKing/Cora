@@ -38,6 +38,12 @@ class TopicsBody(BaseModel):
     topics: list[str]
 
 
+class CheckBody(BaseModel):
+    supported: str
+    strength: str
+    note: str | None = None
+
+
 def _doc_meta(conn, card) -> dict[str, dict]:
     docs = db.docs_by_pmid(conn, [e.pmid for e in card.draft.evidence])
     return {
@@ -191,6 +197,48 @@ def create_app(db_path: str | None = None, recheck_runner=None) -> FastAPI:
         text = export_draft(card, docs)
         c.close()
         return {"draft": text, "status": card.status}
+
+    @app.get("/review", response_class=HTMLResponse)
+    def review_page():
+        return (STATIC / "review.html").read_text(encoding="utf-8")
+
+    @app.get("/api/review/queue")
+    def review_queue(topic: list[str] | None = Query(default=None), limit: int = 50):
+        from . import review
+
+        c = conn()
+        try:
+            out = review.queue(c, topic_keys=topic, limit=limit)
+        except topics.TopicError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from None
+        finally:
+            c.close()
+        return out
+
+    @app.get("/api/review/{card_id}")
+    def review_card(card_id: str):
+        from . import review
+
+        c = conn()
+        try:
+            return review.card_for_review(c, card_id)
+        except KeyError:
+            raise HTTPException(status_code=404, detail=f"no card {card_id}") from None
+        finally:
+            c.close()
+
+    @app.post("/api/review/{card_id}")
+    def review_verdict(card_id: str, body: CheckBody):
+        """The user's own verdict, typed on their own machine: recorded as theirs."""
+        from . import connect
+
+        c = conn()
+        try:
+            return connect.human_check(c, card_id, body.supported, body.strength, body.note or "", via="cli")
+        except connect.ConnectorError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from None
+        finally:
+            c.close()
 
     @app.get("/api/metrics")
     def get_metrics(topic: list[str] | None = Query(default=None)):

@@ -53,6 +53,10 @@
     <label style="font-size:13px;color:var(--muted)"><input type="checkbox" id="mock"> mock drafter (no API key)</label>
     <label style="font-size:13px;color:var(--muted)"><input type="checkbox" id="judge" checked> judge the pattern</label>
   </form>
+  <div class="panel" id="reviewPanel" style="display:none">
+    <h2>Waiting for your verdict <span style="float:right;font-weight:normal;text-transform:none"><a href="/review">Review now →</a></span></h2>
+    <div class="meta" id="reviewNote"></div>
+  </div>
   <div class="panel" id="topicPanel">
     <h2>Topics <span style="float:right;font-weight:normal;text-transform:none"><button id="topicSave" onclick="saveTopics()">Save topics</button></span></h2>
     <div id="topics"></div>
@@ -133,6 +137,17 @@ async function loadSpecies() {
 }
 
 function selectedSpecies() { return [...document.querySelectorAll('input[name=sp]:checked')].map(i => i.value); }
+
+async function loadReviewQueue() {
+  try {
+    const q = await api('/api/review/queue');
+    if (!q.n_waiting) { $('#reviewPanel').style.display = 'none'; return; }
+    $('#reviewPanel').style.display = '';
+    $('#reviewNote').innerHTML = `<b>${q.n_waiting}</b> card${q.n_waiting===1?'':'s'} drafted by an assistant `
+      + `${q.n_waiting===1?'is':'are'} waiting for you to read the sources and judge them. `
+      + `Until then they do not export clean.`;
+  } catch (e) { $('#reviewPanel').style.display = 'none'; }
+}
 
 async function loadMetrics() {
   const m = await api('/api/metrics');
@@ -259,7 +274,7 @@ $('#ask').addEventListener('submit', async ev => {
   $('#go').disabled = false;
 });
 
-loadTopics(); loadSpecies(); loadMetrics(); loadRecheck(); loadConvergence(); loadLedger();
+loadTopics(); loadSpecies(); loadMetrics(); loadRecheck(); loadConvergence(); loadLedger(); loadReviewQueue();
 </script>
 </body>
 </html>
