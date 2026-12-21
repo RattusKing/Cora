@@ -398,10 +398,13 @@ def human_check(conn, card_id: str, supported: str, strength: str, note: str = "
                      "note": note, "via": via},
         "status": card.status,
         "note": ("this verdict is the person's, not the model's - it is what makes the card's "
-                 "check independent" + ("" if via in ("cli", "web") else
+                 "check independent" + ("" if via == "cli" else
+                 (". It is recorded as made in the review page rather than typed at a "
+                  "terminal, because that endpoint has no authentication and Cora cannot "
+                  "tell who entered it" if via == "web" else
                  ". It is recorded as relayed by you rather than typed by them, because a "
                  "verdict you pass on is still your assertion; `cora check` at a terminal "
-                 "records it as theirs")),
+                 "records it as theirs"))),
     }
 
 
@@ -457,10 +460,19 @@ def export_card(conn, card_id: str) -> dict:
         warnings.append("no independent check has been recorded for this card yet "
                         "(run human_check); it was written and submitted by the same model")
     else:
+        # Graded by the strongest path any verdict took. Rounding `web` up to `cli` would
+        # put the weaker provenance back out of sight in the one artifact that leaves Cora.
         checks = db.human_checks(conn, card_id)
-        if checks and all(c.get("via") == "connector" for c in checks):
-            warnings.append("the independent check was relayed by the assistant rather than "
-                            "typed by the person (`cora check` records it as theirs)")
+        paths = {c.get("via") for c in checks}
+        if checks and "cli" not in paths:
+            if paths == {"connector"}:
+                warnings.append("the independent check was relayed by the assistant rather than "
+                                "typed by the person (`cora check` records it as theirs)")
+            else:
+                warnings.append("the independent check was recorded through the local review "
+                                "page, which has no authentication, so Cora cannot tell who "
+                                "entered it (`cora check` at a terminal records it as the "
+                                "person's own)")
     return {"card_id": card_id, "status": card.status, "draft": export_draft(card, docs), "warnings": warnings}
 
 

@@ -384,3 +384,44 @@ def test_a_verdict_records_which_path_it_came_from(conn):
     assert any("recorded in the review page" in f for f in ledger.get(conn, card["id"]).flags)
     with pytest.raises(connect.ConnectorError):
         connect.human_check(conn, card["id"], "yes", "equal", via="telepathy")
+
+
+def test_a_paper_with_no_abstract_is_not_reported_as_missing(conn):
+    """The gate accepts a quote found in the TITLE, which is all an abstract-less record
+    has. Conflating "no abstract" with "no paper" printed a falsehood and threw away the
+    one highlight such a paper can offer."""
+    doc = {"pmid": "1000070", "title": "Hyaluronan contributes to cancer resistance in the naked mole-rat",
+           "abstract": "", "pub_types": ["Journal Article"]}
+    assert check_item(EvidenceItem(pmid="1000070", quote="Hyaluronan contributes to cancer resistance"),
+                      {"1000070": doc}) is None
+    ctx = review.quote_in_context("Hyaluronan contributes to cancer resistance", doc)
+    assert ctx["found_in"] == "title" and ctx["highlighted"] is True
+    # ... and a genuinely absent paper still says so
+    assert review.quote_in_context(GOOD, {})["found_in"] == "paper_missing"
+
+
+def test_the_export_does_not_round_a_page_verdict_up_to_a_typed_one(conn):
+    """The export is what leaves Cora, so it must carry the weaker provenance rather than
+    let a `web` verdict pass for a `cli` one."""
+    card = _submit(conn, evidence=[{"pmid": "1000001", "quote": GOOD},
+                                   {"pmid": "1000002", "quote": "Hypoxia tolerance in the naked mole-rat is associated with altered fructose metabolism in the brain."}])
+    connect.human_check(conn, card["id"], "yes", "equal", via="web")
+    warnings = connect.export_card(conn, card["id"])["warnings"]
+    assert any("no authentication" in w for w in warnings)
+    assert not any("relayed by the assistant" in w for w in warnings)
+
+    # a terminal verdict clears it; a connector-only one gets its own wording
+    connect.human_check(conn, card["id"], "yes", "equal", via="cli")
+    assert connect.export_card(conn, card["id"])["warnings"] == []
+
+    other = _submit(conn, query="other", evidence=[{"pmid": "1000001", "quote": GOOD}])
+    connect.human_check(conn, other["id"], "yes", "equal", via="connector")
+    assert any("relayed by the assistant" in w for w in connect.export_card(conn, other["id"])["warnings"])
+
+
+def test_the_returned_note_does_not_overclaim_for_a_page_verdict(conn):
+    card = _submit(conn)
+    web = connect.human_check(conn, card["id"], "yes", "equal", via="web")
+    assert "no authentication" in web["note"] and "cannot tell who entered it" in web["note"]
+    cli = connect.human_check(conn, card["id"], "yes", "equal", via="cli")
+    assert "no authentication" not in cli["note"]

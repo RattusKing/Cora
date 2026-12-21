@@ -161,10 +161,12 @@ def quote_in_context(quote: str, doc: dict) -> dict:
     abstract = doc.get("abstract") or ""
     title = doc.get("title") or ""
     pmid = str(doc.get("pmid") or "")
-    if not doc or not abstract:
+    if not doc:
         # The paper left the corpus (a re-ingest, a prune). The quote was verified when the
         # card was made; it is the paper that is missing, so say that rather than cast
-        # doubt on the quote and show an empty box.
+        # doubt on the quote and show an empty box. Note the test is `not doc`, not
+        # `not abstract`: a record with no abstract is still here, and the gate accepts a
+        # quote taken from its title, which is then the only text there is to show.
         return {
             "found_in": "paper_missing",
             "before": "", "quote": quote, "after": "",
@@ -399,7 +401,9 @@ def render_card(card: dict, width: int = 96, colour: bool = False) -> str:
         bits = [str(e["year"] or "?"), ", ".join(e["species"]) or "?"]
         if e["is_review"]:
             bits.append("REVIEW")
-        lines.append(f"{bold}{head}{off}  ({' · '.join(bits)})  {e['title'][:width - len(head) - 12]}")
+        meta = f"  ({' · '.join(bits)})  "
+        room = max(20, width - len(head) - len(meta))
+        lines.append(f"{bold}{head}{off}{meta}{e['title'][:room]}")
         for w in e["warnings"]:
             lines.append(f"    {'!!' if w['level'] == 'high' else '!'} {_wrap(w['text'], width - 7, '       ')}")
         ctx = e["context"]

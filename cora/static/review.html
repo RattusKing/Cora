@@ -104,8 +104,8 @@
 
 <script>
 const $ = s => document.querySelector(s);
-const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
-let QUEUE = [], CARD = null, PICK = {supported:null, strength:null}, BUSY = false;
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+let QUEUE = [], CARD = null, PICK = {supported:null, strength:null}, BUSY = false, TOTAL = 0;
 
 async function api(path, opts) {
   const r = await fetch(path, Object.assign({headers:{'content-type':'application/json'}}, opts||{}));
@@ -117,7 +117,7 @@ async function api(path, opts) {
 async function load() {
   try {
     const q = await api('/api/review/queue');
-    QUEUE = q.cards;
+    QUEUE = q.cards; TOTAL = q.n_waiting;
     if (!QUEUE.length) return renderEmpty(q);
     await show(QUEUE[0].id);
   } catch (e) { $('#main').innerHTML = `<p class="err">${esc(e.message)}</p>`; }
@@ -149,8 +149,9 @@ async function show(id) {
     return;
   }
   const i = Math.max(0, QUEUE.findIndex(c => c.id === id));
-  $('#progress').textContent = QUEUE.length === 1
-    ? '1 card waiting' : `card ${i+1} of ${QUEUE.length} waiting`;
+  const more = TOTAL > QUEUE.length ? ` of ${TOTAL} waiting` : '';
+  $('#progress').textContent = QUEUE.length === 1 && !more
+    ? '1 card waiting' : `card ${i+1} of ${QUEUE.length}${more || ' waiting'}`;
   render();
   window.scrollTo(0,0);
 }
@@ -187,7 +188,9 @@ function questionBlock(q) {
   return `<div class="q">
     <div class="question">${esc(q.question)}</div>
     <div class="meta">${q.key === 'supported'
-      ? 'Read the highlighted sentences in context above, not the claim.'
+      ? (CARD.evidence.every(e => e.context.highlighted)
+          ? 'Read the highlighted sentences in context above, not the claim.'
+          : 'Read the quotes above against their papers, not the claim. Some could not be marked in place.')
       : 'A claim that says more than its sources fails the card.'}</div>
     ${q.options.map((o,n) => `<button class="choice" data-k="${esc(q.key)}" data-v="${esc(o.value)}"
         aria-pressed="false" onclick="pick('${esc(q.key)}','${esc(o.value)}')">
@@ -225,7 +228,9 @@ function render() {
       <div class="label">The claim you are judging</div>
       <div class="text">${esc(c.pattern)}</div>
       <div class="meta" style="margin-top:8px">${esc(c.evidence_band)} · status ${esc(c.status)}
-        · ${esc((c.topics||[]).join(', '))}</div>
+        · ${esc((c.topics||[]).join(', '))}
+        ${c.gate && c.gate.deleted ? `· <span class="note high">${c.gate.verified} of
+          ${c.gate.submitted} citations survived the gate</span>` : ''}</div>
     </div>
     <div class="banner info"><b>Cora checked that these words appear in these papers.</b>
       It cannot tell whether they mean what the claim says — that is what you are deciding.</div>
@@ -287,7 +292,10 @@ async function save() {
     $('#progress').textContent = QUEUE.length ? `${QUEUE.length} still waiting` : 'nothing waiting';
     $('#main').innerHTML = `<div class="banner ${kept ? 'good' : 'warn'}">
         <b>Recorded.</b> The card is now <b>${esc(res.status)}</b>${kept ? '' : ' — it will not export clean'}.
-        Your verdict is stored as yours, not the model's.</div>
+        Stored as recorded in this page: this endpoint has no sign-in, so Cora notes where the
+        verdict came from rather than vouching for who typed it.
+        <span class="meta">(<code>cora check ${esc(res.card_id)} …</code> at a terminal records
+        one as typed by you.)</span></div>
       <div class="bar"><button class="primary" onclick="next()">
         ${QUEUE.length ? 'Next card (' + QUEUE.length + ' left)' : 'Done — back to the ledger'}</button></div>`;
   } catch (e) { BUSY = false; syncButtons(); $('#err').textContent = e.message; }
