@@ -150,6 +150,48 @@ def _mid_expansion(index_map: list[int], first: int, last: int) -> bool:
     return last + 1 < len(index_map) and index_map[last + 1] == index_map[last]
 
 
+CONTEXT_CHARS = 1200
+
+
+def _window(text: str, start: int, end: int, margin: int = CONTEXT_CHARS) -> tuple[int, int]:
+    """Paragraph-aligned bounds around [start, end), so the context reads as written.
+
+    Cutting mid-sentence would make the reader reconstruct what was clipped; cutting at a
+    paragraph break, or failing that at a sentence end, gives them whole sentences either
+    side of the quote - which is the entire point of showing context at all.
+    """
+    lo, hi = max(0, start - margin), min(len(text), end + margin)
+    raw_lo, raw_hi = lo, hi
+    # Search outward, not inward. The boundary wanted before the quote is the FIRST one
+    # at or after `start - margin` - the furthest back that still reads cleanly. Taking
+    # the nearest one instead collapses the window onto the quote: in a section with no
+    # paragraph break inside the margin it returned the sentence immediately before, or
+    # nothing at all, under a page that says it is showing the paragraphs around it.
+    if lo:
+        brk = text.find("\n\n", lo, start)
+        if brk == -1:
+            brk = text.find(". ", lo, start)
+            lo = brk + 2 if brk != -1 else lo
+        else:
+            lo = brk + 2
+    if hi < len(text):
+        brk = text.rfind("\n\n", end, hi)
+        if brk == -1:
+            brk = text.rfind(". ", end, hi)
+            hi = brk + 1 if brk != -1 else hi
+        else:
+            hi = brk
+    # Aligning to a boundary must not leave nothing to read. When the quote starts (or
+    # ends) a paragraph, the only break inside the margin is the adjacent one, and
+    # honouring it collapses the context to zero while the page goes on claiming to show
+    # the paragraphs around the quote. Fall back to the plain margin.
+    if lo >= start and raw_lo < start:
+        lo = raw_lo
+    if hi <= end and raw_hi > end:
+        hi = raw_hi
+    return lo, max(hi, end)
+
+
 def quote_in_context(quote: str, doc: dict) -> dict:
     """Where a quote sits in its paper, ready to render.
 
@@ -209,6 +251,31 @@ def quote_in_context(quote: str, doc: dict) -> dict:
                     "A title states a conclusion without its qualifications - the abstract "
                     "is below.",
         }
+    for sec in doc.get("sections") or []:
+        span = locate(quote, sec.get("text", ""))
+        if not span:
+            continue
+        start, end = span
+        text = sec["text"]
+        # A section runs to tens of thousands of characters. Show the paragraphs around
+        # the quote rather than the whole of it: the point is the sentences either side,
+        # and a wall of text hides them as surely as an abstract-only card did. The card
+        # says how much was left out, and `/api/paper/{pmid}` serves the whole section.
+        lo, hi = _window(text, start, end)
+        return {
+            "found_in": "fulltext",
+            "section_kind": sec.get("kind", "other"),
+            "section_path": sec.get("path", ""),
+            "before": text[lo:start],
+            "quote": text[start:end],
+            "after": text[end:hi],
+            "highlighted": True,
+            "truncated": lo > 0 or hi < len(text),
+            "section_chars": len(text),
+            # The abstract travels with it: what the paper concluded is the thing a body
+            # sentence is being read against.
+            "abstract": abstract,
+        }
     # The gate verified this quote, so failing to place it means the normalisation could
     # not be mapped back safely. Show the whole abstract and say so, never a guessed span.
     return {
@@ -257,6 +324,40 @@ def _paper_warnings(doc: dict) -> list[dict]:
     return out
 
 
+_NO_FULLTEXT = {
+    "not_in_pmc": "not in PubMed Central - the abstract is all Cora can hold, so an "
+                  "abstract-only quote here is the only kind available",
+    "no_body": "in PubMed Central as metadata only - the publisher deposited no body text, "
+               "so an abstract-only quote here is the only kind available",
+}
+
+
+def _fulltext_note(doc: dict) -> dict:
+    """Whether Cora holds this paper's body, and under what licence."""
+    from . import pmc
+
+    if not doc:
+        # The paper has left the corpus. `quote_in_context` already says so; repeating
+        # "not fetched yet" here would have the same payload give two different reasons.
+        return {"held": False, "note": "this paper is no longer in Cora's corpus"}
+    ft = doc.get("fulltext") or {}
+    sections = doc.get("sections") or []
+    if not sections:
+        return {
+            "held": False,
+            "note": _NO_FULLTEXT.get(ft.get("status", ""),
+                                     "not fetched yet - `cora fulltext` looks for it"),
+        }
+    return {
+        "held": True,
+        "sections": sorted({s["kind"] for s in sections}),
+        "chars": sum(len(s["text"]) for s in sections),
+        "licence": pmc.licence_label(bool(ft.get("open_licence")), ft.get("licence_href") or "",
+                                     ft.get("licence_text") or ""),
+        "open_licence": bool(ft.get("open_licence")),
+    }
+
+
 def card_for_review(conn, card_id: str) -> dict:
     """Everything a person needs to judge one card, and nothing that would nudge them."""
     card = ledger.get(conn, card_id)
@@ -280,6 +381,9 @@ def card_for_review(conn, card_id: str) -> dict:
             "is_review": graph.classify_pub_types(doc.get("pub_types")) == "review",
             "warnings": _paper_warnings(doc),
             "context": quote_in_context(item.quote, doc),
+            # What Cora holds of this paper, so the reader knows whether an abstract-only
+            # quote was a choice or the only thing there was.
+            "full_text": _fulltext_note(doc),
         })
 
     strong = strong_words_in(card.draft.pattern)
@@ -398,11 +502,15 @@ def queue(conn, topic_keys: list[str] | None = None, limit: int = 50) -> dict:
     }
 
 
+def _headline(card: dict) -> str:
+    return f"card {card['id']} · {card['status']} · {card['evidence_band']}"
+
+
 def render_card(card: dict, width: int = 96, colour: bool = False) -> str:
     """The same review, for a terminal. Same facts, same order, no model."""
     bold, dim, mark, off = ("\033[1m", "\033[2m", "\033[7m", "\033[0m") if colour else ("", "", "", "")
     lines = [f"{bold}{_wrap(card['pattern'], width, '')}{off}",
-             f"{dim}card {card['id']} · {card['status']} · {card['evidence_band']}{off}", ""]
+             f"{dim}{_wrap(_headline(card), width, '')}{off}", ""]
     sl = card["strong_language"]
     # The strength note describes a word search over the quotes. With no quotes it would
     # end "read the quotes and decide" under a card that has none.
@@ -419,6 +527,11 @@ def render_card(card: dict, width: int = 96, colour: bool = False) -> str:
         for w in e["warnings"]:
             lines.append(f"    {'!!' if w['level'] == 'high' else '!'} {_wrap(w['text'], width - 7, '       ')}")
         ctx = e["context"]
+        if ctx.get("found_in") == "fulltext":
+            tail = (f" (paragraphs around the quote, of {ctx['section_chars']:,} characters)"
+                    if ctx.get("truncated") else "")
+            where = f"from the full text · {ctx.get('section_path') or ctx.get('section_kind')}{tail}"
+            lines.append(f"    {dim}{_wrap(where, width - 6, '      ')}{off}")
         if ctx.get("note"):
             lines.append(f"    {dim}{_wrap(ctx['note'], width - 6, '      ')}{off}")
         body = f"{ctx['before']}{mark}{ctx['quote']}{off}{ctx['after']}" if ctx["highlighted"] \

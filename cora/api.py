@@ -8,7 +8,7 @@ from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 
-from . import config, db, generate, ledger, metrics, recheck, topics
+from . import config, connect, db, generate, ledger, metrics, recheck, topics
 from .card import export_draft, render_tight
 from .llm import get_llm
 
@@ -45,7 +45,7 @@ class CheckBody(BaseModel):
 
 
 def _doc_meta(conn, card) -> dict[str, dict]:
-    docs = db.docs_by_pmid(conn, [e.pmid for e in card.draft.evidence])
+    docs = db.docs_by_pmid(conn, [e.pmid for e in card.draft.evidence], fulltext=False)
     return {
         p: {"title": d.get("title"), "pub_year": d.get("pub_year"), "species": d.get("species", []), "journal": d.get("journal"), "flags": d.get("flags", [])}
         for p, d in docs.items()
@@ -81,6 +81,40 @@ def create_app(db_path: str | None = None, recheck_runner=None) -> FastAPI:
         rows = anage.panel_summary(c, topic_keys=tks)
         c.close()
         return {"default": [r["key"] for r in rows], "topics": tks, "species": rows}
+
+    @app.get("/api/fulltext")
+    def fulltext(topic: list[str] | None = Query(default=None)):
+        """What Cora holds of the papers themselves, not just their abstracts."""
+        c = conn()
+        try:
+            tks = topics.resolve(topic, c)
+        except topics.TopicError as e:
+            c.close()
+            raise HTTPException(status_code=400, detail=str(e))
+        stats = db.fulltext_stats(c, tks)
+        c.close()
+        return {"topics": tks, **stats}
+
+    @app.get("/api/paper/{pmid}")
+    def paper(pmid: str, kind: str | None = None, query: str | None = None,
+              max_chars: int = connect.MAX_READ_CHARS):
+        """One paper's stored sections, for reading a quote in the context of the section.
+
+        The default budget is the maximum rather than `read_paper`'s conversational one:
+        nothing here is being put in a model's context, and the review page points a
+        reader at this endpoint for the whole section.
+        """
+        c = conn()
+        try:
+            out = connect.read_paper(c, pmid, kind=kind, query=query, max_chars=max_chars)
+        except connect.ConnectorError as e:
+            # A missing paper is 404; a bad `kind` is the caller's mistake, and saying
+            # "not found" about a paper that is present would be a lie about the corpus.
+            missing = "not in Cora's corpus" in str(e)
+            raise HTTPException(status_code=404 if missing else 400, detail=str(e))
+        finally:
+            c.close()
+        return out
 
     @app.get("/api/topics")
     def get_topics():
@@ -135,7 +169,7 @@ def create_app(db_path: str | None = None, recheck_runner=None) -> FastAPI:
             name = type(e).__name__
             status = 401 if ("Authentication" in name or "PermissionDenied" in name) else 502
             raise HTTPException(status_code=status, detail=f"model call failed: {e}")
-        docs = db.docs_by_pmid(c, [e.pmid for e in card.draft.evidence])
+        docs = db.docs_by_pmid(c, [e.pmid for e in card.draft.evidence], fulltext=False)
         out = {"card": card.model_dump(), "tight": render_tight(card, docs), "docs": _doc_meta(c, card)}
         c.close()
         return out
@@ -148,7 +182,9 @@ def create_app(db_path: str | None = None, recheck_runner=None) -> FastAPI:
         out = []
         for r in rows:
             card = r["card"]
-            docs = db.docs_by_pmid(c, [e.pmid for e in card.draft.evidence])
+            # A listing: titles and years only. `render_tight` reads the stamped
+            # section off the card itself, so it needs no body text here.
+            docs = db.docs_by_pmid(c, [e.pmid for e in card.draft.evidence], fulltext=False)
             out.append(
                 {
                     "card": card.model_dump(), "state": r["state"], "duplicate_of": r["duplicate_of"], "expanded": r["expanded"],

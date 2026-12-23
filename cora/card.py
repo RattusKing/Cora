@@ -22,9 +22,13 @@ _HUMAN_LEVER_NOTE = "animal data only - no human application"
 
 
 class EvidenceItem(BaseModel):
-    pmid: str = Field(description="PubMed ID of the abstract the quote is taken from")
-    quote: str = Field(description="A verbatim span copied exactly from that abstract, at least ~25 characters")
+    pmid: str = Field(description="PubMed ID of the paper the quote is taken from")
+    quote: str = Field(description="A verbatim span copied exactly from that paper, at least ~25 characters")
     note: str = Field(default="", description="What this quote supports, in a few words")
+    # Filled in by the citation gate, never by a model: whichever of these a caller sends
+    # is overwritten with where Cora actually found the quote.
+    found_in: str = Field(default="", description="Set by Cora: abstract, title, methods, results, ...")
+    found_in_path: str = Field(default="", description="Set by Cora: the section heading it was found under")
 
 
 class SpeciesSupport(BaseModel):
@@ -139,7 +143,19 @@ def evidence_band(passed: list[EvidenceItem], docs_by_pmid: dict[str, dict]) -> 
     if n_q == 0:
         label = "ungrounded - nothing survived the gate"
     else:
-        label = f"{n_q} verified quote{'s' if n_q != 1 else ''} · {n_p} abstract{'s' if n_p != 1 else ''} · {n_s} species · abstract-only"
+        # "abstract-only" was the standing caveat on every card: an abstract states a
+        # conclusion, and the methods that decide whether to believe it were never read.
+        # Where a quote now comes from the body of the paper, the band says so, because
+        # that is the difference between citing a claim and citing a measurement.
+        body = sorted({e.found_in for e in passed if e.found_in not in ("", "abstract", "title")})
+        if not body:
+            depth = "abstract-only"
+        elif all(e.found_in not in ("abstract", "title") for e in passed):
+            depth = "full text (" + ", ".join(body) + ")"
+        else:
+            depth = "abstract + full text (" + ", ".join(body) + ")"
+        label = (f"{n_q} verified quote{'s' if n_q != 1 else ''} · {n_p} "
+                 f"paper{'s' if n_p != 1 else ''} · {n_s} species · {depth}")
     return EvidenceBand(n_verified_quotes=n_q, n_pmids=n_p, n_species=n_s, label=label)
 
 
@@ -176,7 +192,8 @@ def render_tight(card: Card, docs_by_pmid: dict[str, dict]) -> str:
     if card.draft.evidence:
         e = max(card.draft.evidence, key=lambda x: len(x.quote))
         title = docs_by_pmid.get(e.pmid, {}).get("title", "")
-        lines.append(f'  quote   "{e.quote}"  - PMID {e.pmid}{(" · " + title[:70]) if title else ""}')
+        where = f" · {e.found_in}" if e.found_in and e.found_in != "abstract" else ""
+        lines.append(f'  quote   "{e.quote}"  - PMID {e.pmid}{where}{(" · " + title[:70]) if title else ""}')
     else:
         lines.append("  quote   (none survived the gate)")
     lines.append(f"  against {card.draft.objection}")
@@ -214,6 +231,8 @@ def export_draft(card: Card, docs_by_pmid: dict[str, dict]) -> str:
         cite = f"(PMID {e.pmid}"
         if d.get("pub_year"):
             cite += f", {d['pub_year']}"
+        if e.found_in and e.found_in not in ("abstract", "title"):
+            cite += f", {e.found_in}"
         cite += ")"
         sentences.append(f'"{e.quote}" {cite}')
     sentences.append(f"Strongest objection: {card.draft.objection}")

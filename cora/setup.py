@@ -158,12 +158,21 @@ def render(res: SetupResult, conn) -> str:
     lines.append(f"  corpus: {db.count_docs(conn, tks)} unique abstracts across {len(counts)} species")
     for k in tks:
         lines.append(f"    {k:<18} {by_topic.get(k, 0)} abstracts")
+    ft = db.fulltext_stats(conn, tks)
+    if ft["tried"]:
+        lines.append(f"  full text: {ft['with_fulltext']} papers ({ft['coverage']:.0%}), "
+                     f"{ft['chars']:,} characters")
+    else:
+        lines.append("  full text: none yet - `cora fulltext` fetches the methods and results "
+                     "for the papers PubMed Central serves (about half)")
     lines.append("")
     if res.ok:
         example = EXAMPLE_QUERY.get(tks[0], "a mechanism this topic cares about")
         lines.append("ready. try:")
         lines.append(f'  cora ask "{example}"')
         lines.append(f'  cora ask "{example}" --mock   # no API key needed')
+        if not ft["tried"]:
+            lines.append("  cora fulltext                                       # methods and results, not just abstracts")
         lines.append("  cora topics                                         # add or remove topics")
         lines.append("  cora serve                                          # web UI at http://127.0.0.1:8000")
     else:

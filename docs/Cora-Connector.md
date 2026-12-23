@@ -113,10 +113,32 @@ That split earned itself twice while being built: the MCP SDK renamed `FastMCP` 
 `MCPServer` and `serverInfo` to `server_info` between versions, and both breaks landed in
 the adapter and its wire test, not in the rules.
 
-Thirteen tools: `corpus_status`, `search_corpus`, `submit_card`, `list_cards`, `show_card`,
-`human_check`, `record_feedback`, `export_card`, `list_topics`, `set_topics`, `convergence`,
-`run_recheck`, `metrics_summary`. A test asserts every handler is wired, so a new one cannot
-be forgotten.
+Fifteen tools: `corpus_status`, `search_corpus`, `read_paper`, `search_passages`,
+`submit_card`, `list_cards`, `show_card`, `human_check`, `record_feedback`, `export_card`,
+`list_topics`, `set_topics`, `convergence`, `run_recheck`, `metrics_summary`. A test
+asserts the exposed set *equals* the handler set, so a handler added without being exposed
+fails, and exposing one properly needs no count edited.
+
+### Reading the papers, not just their abstracts
+
+`read_paper` and `search_passages` exist because an abstract states a conclusion and the
+methods and results say whether to believe it. A caller that can read the methods can quote
+a sample size, a control, or the group where the effect did not appear - and Cora records
+which section each quote came from, so the card says whether its evidence is a measurement
+or a summary of one.
+
+Two things this had to get right:
+
+- **A trimmed passage must stay quotable.** `read_paper` trims to a budget, because a
+  41,000-character paper will not fit in a conversation. If it cut mid-sentence, a quote
+  copied from what it returned would fail the gate - Cora would be handing out text and
+  then rejecting it. So trims land on sentence and paragraph boundaries, and the budget is
+  allowed to run one sentence over rather than cut one short. A test copies the edges of
+  every trimmed section back through the gate.
+- **The budget is a ceiling, not a target.** The first version applied a 600-character
+  minimum per snippet *after* the budget was spent; on a 57-section paper that returned
+  31,000 characters against a 6,000-character request. Sections that no longer fit are now
+  reported as omitted, and the counts reconcile: returned + omitted = the paper's sections.
 
 ## Checked, beyond the tests
 
@@ -148,9 +170,13 @@ misleading - the first card built while testing this page claimed DNA repair und
 extreme lifespan, quoting a sentence whose *next* sentence said measurements "have not
 substantiated such a relationship". Only a reader sees that.
 
-So the page shows each quote **inside its own abstract**, plus what changes a quote's worth:
-review versus primary study, retraction and erratum flags, the paper's age, whether the
-quote came from the title, and what the gate deleted before the card was shown.
+So the page shows each quote **inside its own text** - the abstract it came from, or, for a
+full-text quote, the paragraphs around it in its own section, with the section named and
+the paper's own abstract alongside - plus what changes a quote's worth: review versus
+primary study, retraction and erratum flags, the paper's age, whether the quote came from
+the title, and what the gate deleted before the card was shown. A quote taken from the
+abstract of a paper whose full text Cora *does* hold is marked as such, so the reader can
+see that reading further was a choice rather than a limit.
 
 **The highlight is tied to the gate, not to a second search.** The gate compares text that
 has been NFKC-normalised, punctuation-folded, whitespace-collapsed and casefolded, so a

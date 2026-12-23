@@ -35,6 +35,28 @@ def normalize(s: str) -> str:
     return _WS.sub(" ", s).strip()
 
 
+def find_in_doc(quote: str, doc: dict) -> dict | None:
+    """Where in this paper the quote appears, or None.
+
+    The abstract and title first, then the stored full-text sections if there are any. The
+    answer is not just yes/no: a sentence from the Methods ("animals were housed in groups
+    of six") and the same words in a Discussion of someone else's work are different kinds
+    of evidence, and the card says which.
+    """
+    q = normalize(quote).casefold()
+    if not q:
+        return None
+    if q in normalize(doc.get("abstract", "")).casefold():
+        return {"where": "abstract", "kind": "abstract", "path": "Abstract"}
+    if q in normalize(doc.get("title", "")).casefold():
+        return {"where": "title", "kind": "title", "path": "Title"}
+    for i, sec in enumerate(doc.get("sections") or []):
+        if q in normalize(sec.get("text", "")).casefold():
+            return {"where": "fulltext", "kind": sec.get("kind", "other"),
+                    "path": sec.get("path", ""), "ord": sec.get("ord", i)}
+    return None
+
+
 def check_item(item: EvidenceItem, docs_by_pmid: dict[str, dict]) -> str | None:
     """Return None if the item passes, otherwise the failure reason."""
     pmid = str(item.pmid).strip()
@@ -44,12 +66,11 @@ def check_item(item: EvidenceItem, docs_by_pmid: dict[str, dict]) -> str | None:
     q = normalize(item.quote)
     if len(q) < config.MIN_QUOTE_CHARS:
         return "quote_too_short"
-    hay = normalize(doc.get("abstract", "")).casefold()
-    title = normalize(doc.get("title", "")).casefold()
-    qf = q.casefold()
-    if qf in hay or qf in title:
+    if find_in_doc(item.quote, doc) is not None:
         return None
-    return "quote_not_in_abstract"
+    # Two different failures. Without full text Cora only ever saw the abstract, so it
+    # cannot say the sentence is not in the paper - only that it is not in what Cora holds.
+    return "quote_not_in_paper" if doc.get("sections") else "quote_not_in_abstract"
 
 
 def gate_draft(draft: CardDraft, docs_by_pmid: dict[str, dict]) -> tuple[CardDraft, GateSummary]:
@@ -60,7 +81,12 @@ def gate_draft(draft: CardDraft, docs_by_pmid: dict[str, dict]) -> tuple[CardDra
     for item in draft.evidence:
         reason = check_item(item, docs_by_pmid)
         if reason is None:
-            passed.append(item)
+            # Cora records where it found the quote, overwriting whatever the caller put
+            # there. Like species support, this is computed from the corpus, never taken
+            # on the model's word - a card claiming a Methods quote must have one.
+            loc = find_in_doc(item.quote, docs_by_pmid[str(item.pmid).strip()]) or {}
+            passed.append(item.model_copy(update={
+                "found_in": loc.get("kind", ""), "found_in_path": loc.get("path", "")}))
         else:
             failed.append({"pmid": item.pmid, "quote": item.quote, "reason": reason})
     n = len(draft.evidence)
