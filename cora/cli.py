@@ -112,6 +112,100 @@ def cmd_ingest(args):
     conn.close()
 
 
+def cmd_fulltext(args):
+    """Fetch the body of every paper PubMed Central serves, for the topics in scope."""
+    from . import pmc
+
+    conn = _conn(args)
+    tks = _topics_or_exit(conn, args.topic)
+    if args.status:
+        _print_fulltext_status(conn, tks)
+        conn.close()
+        return
+    pmids = [r["pmid"] for r in conn.execute(
+        f"""SELECT DISTINCT pmid FROM doc_topic WHERE topic_key IN ({','.join('?' * len(tks))})
+            ORDER BY pmid""", tks).fetchall()]
+    if not pmids:
+        conn.close()
+        sys.exit(f"no abstracts stored for {', '.join(tks)} - run `cora ingest` first")
+    print(f"{len(pmids)} papers in {', '.join(tks)}"
+          + ("" if args.refresh else " (already-tried papers are skipped; --refresh re-fetches)"))
+
+    def progress(done, total, out):
+        print(f"  {done}/{total} fetched · {out['stored']} with full text · "
+              f"{out['chars']:,} characters", flush=True)
+
+    try:
+        out = pmc.fetch(conn, pmids, refresh=args.refresh, progress=progress if args.verbose else None)
+    except pmc.PMCError as e:
+        conn.close()
+        sys.exit(str(e))
+    if not out["asked"]:
+        print("nothing to fetch - every paper has been tried already (use --refresh to re-fetch)")
+    else:
+        print(f"\nasked for {out['asked']} · in PMC {out['in_pmc']} · full text stored "
+              f"{out['stored']} · in PMC without a body {out['no_body']} · "
+              f"not in PMC {out['not_in_pmc']}")
+        print(f"{out['chars']:,} characters of body text stored")
+    if args.refresh:
+        _warn_about_stale_quotes(conn)
+    _print_fulltext_status(conn, tks)
+    conn.close()
+
+
+def _warn_about_stale_quotes(conn):
+    """Say if a refresh moved the ground under a stored card.
+
+    A card's quotes were verified against the text as it stood when the card was made. If
+    a re-fetch changes that text - a better parser, or the publisher depositing a revised
+    version - a quote can stop matching. Cora fails closed either way (the review page
+    marks it unverified rather than highlighting a guess), but the user should hear it
+    from the command that caused it, not discover it later.
+    """
+    from . import gate, ledger
+
+    stale = []
+    for row in ledger.list_cards(conn, include_archived=True, limit=100000):
+        card = row["card"]
+        pmids = [e.pmid for e in card.draft.evidence]
+        if not pmids:
+            continue
+        docs = db.docs_by_pmid(conn, pmids)
+        bad = [e for e in card.draft.evidence
+               if gate.find_in_doc(e.quote, docs.get(e.pmid, {})) is None]
+        if bad:
+            stale.append((card.id, len(bad), len(card.draft.evidence)))
+    if not stale:
+        return
+    print(f"\nwarning: {len(stale)} stored card(s) now have quotes that no longer match the "
+          "stored text.\n  The text changed under them - they were verified against the "
+          "earlier version.\n  Cora will not highlight a quote it cannot find, and says so "
+          "on the card:")
+    for cid, bad, total in stale[:10]:
+        print(f"    {cid}: {bad} of {total} quotes")
+    if len(stale) > 10:
+        print(f"    ... and {len(stale) - 10} more")
+
+
+def _print_fulltext_status(conn, tks):
+    from . import pmc  # noqa: F401 - imported for the module docstring's sake in --help
+
+    ft = db.fulltext_stats(conn, tks)
+    if not ft["tried"]:
+        print(f"\nno full text fetched yet for {', '.join(tks)} ({ft['docs']} papers). "
+              "Run `cora fulltext` to fetch it.")
+        return
+    print(f"\nfull text for {', '.join(tks)}:")
+    print(f"  {ft['with_fulltext']} of {ft['docs']} papers ({ft['coverage']:.0%}), "
+          f"{ft['sections']:,} sections, {ft['chars']:,} characters")
+    print(f"  {ft['not_in_pmc']} are not in PubMed Central; {ft['no_body']} are in PMC "
+          "with metadata only")
+    print(f"  {ft['open_licence']} of {ft['with_fulltext']} carry an open licence. The rest are "
+          "readable in PMC but\n  all rights reserved: quote them with their citation, do not "
+          "redistribute them.")
+    print("  Stored on this machine only - data/ is not committed.")
+
+
 def cmd_recheck(args):
     from . import recheck
 
@@ -624,6 +718,12 @@ def build_parser() -> argparse.ArgumentParser:
     s = topic_arg(sub.add_parser("ingest", help="fetch ALL PubMed abstracts for each topic/species pair"))
     s.add_argument("--species", nargs="*", help="species keys (default: every species of the chosen topics)")
     s.set_defaults(fn=cmd_ingest)
+
+    s = topic_arg(sub.add_parser("fulltext", help="fetch full text from PubMed Central for the stored papers, so cards can quote methods and results"))
+    s.add_argument("--refresh", action="store_true", help="re-fetch papers already tried, including the ones PMC had nothing for")
+    s.add_argument("--status", action="store_true", help="print what is stored without fetching anything")
+    s.add_argument("--verbose", action="store_true", help="show per-batch progress")
+    s.set_defaults(fn=cmd_fulltext)
 
     s = topic_arg(sub.add_parser("recheck", help="fetch only new abstracts, flag retracted/corrected sources, report what changed per card"))
     s.add_argument("--species", nargs="*")

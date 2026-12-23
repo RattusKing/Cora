@@ -82,6 +82,33 @@ def create_app(db_path: str | None = None, recheck_runner=None) -> FastAPI:
         c.close()
         return {"default": [r["key"] for r in rows], "topics": tks, "species": rows}
 
+    @app.get("/api/fulltext")
+    def fulltext(topic: list[str] | None = Query(default=None)):
+        """What Cora holds of the papers themselves, not just their abstracts."""
+        c = conn()
+        try:
+            tks = topics.resolve(topic, c)
+        except topics.TopicError as e:
+            c.close()
+            raise HTTPException(status_code=400, detail=str(e))
+        stats = db.fulltext_stats(c, tks)
+        c.close()
+        return {"topics": tks, **stats}
+
+    @app.get("/api/paper/{pmid}")
+    def paper(pmid: str, kind: str | None = None):
+        """One paper's stored sections, for reading a quote in the context of the section."""
+        from . import connect
+
+        c = conn()
+        try:
+            out = connect.read_paper(c, pmid, kind=kind)
+        except connect.ConnectorError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        finally:
+            c.close()
+        return out
+
     @app.get("/api/topics")
     def get_topics():
         c = conn()

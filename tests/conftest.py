@@ -1,6 +1,6 @@
 import pytest
 
-from cora import db
+from cora import db, pmc
 
 # Synthetic corpus: 3 species x 2 abstracts. Long enough for canaries (>120 chars), some with hedges.
 DOCS = [
@@ -43,6 +43,58 @@ def seed_corpus(conn, topic_key="aging"):
         doc["retrieved_at"] = "2026-09-08T00:00:00+00:00"
         db.upsert_doc(conn, doc, d["species"], topic_key=topic_key)
     conn.commit()
+
+
+# Full text for two of the six papers, so tests can tell "this paper has no body" from
+# "this quote is not in the paper". The methods text carries the kind of detail that only
+# exists in a body: a sample size, a strain, a control.
+SECTIONS = {
+    "1000001": [
+        ("introduction", "Introduction",
+         "Cancer is rare in the naked mole-rat. Several mechanisms have been proposed."),
+        ("methods", "Materials and methods",
+         "Fibroblasts were isolated from 12 naked mole-rats (6 male, 6 female, aged 2-4 years) "
+         "and from 12 age-matched mice. Cells were group housed (n = 5 per cage) and cultured "
+         "at 32 degrees C. Hyaluronan was quantified by ELISA in triplicate."),
+        ("results", "Results",
+         "Hyaluronan concentration was 5-fold higher in naked mole-rat medium than in mouse "
+         "medium (p = 0.003). No difference was seen in fibroblast doubling time."),
+        ("discussion", "Discussion",
+         "These data suggest that the extracellular matrix contributes to cancer resistance."),
+    ],
+    "2000001": [
+        ("methods", "Methods",
+         "Specimens of Arctica islandica were collected at 80 m depth off Iceland. Protein "
+         "carbonyl content was measured in 8 individuals per age class."),
+        ("results", "Results",
+         "Protein carbonyl content did not differ between age classes in this sample."),
+    ],
+}
+
+
+def seed_fulltext(conn, pmids=("1000001", "2000001"), licensed=("1000001",)):
+    """Store bodies for some papers, and record the others as genuinely having none."""
+    for d in DOCS:
+        pmid = d["pmid"]
+        if pmid in pmids:
+            sections = [{"kind": k, "path": path, "text": text}
+                        for k, path, text in SECTIONS[pmid]]
+            pmc.store(conn, pmid, f"PMC{pmid}", {
+                "sections": sections,
+                "licence_href": "https://creativecommons.org/licenses/by/4.0/" if pmid in licensed else "",
+                "licence_text": "" if pmid in licensed else "All rights reserved.",
+                "open_licence": pmid in licensed,
+            }, "ok")
+        else:
+            pmc.store(conn, pmid, "", {"sections": []}, "not_in_pmc")
+    conn.commit()
+
+
+@pytest.fixture
+def conn_ft(conn):
+    """A corpus where two papers have full text and four provably do not."""
+    seed_fulltext(conn)
+    return conn
 
 
 @pytest.fixture

@@ -57,6 +57,10 @@
            border:1px solid var(--line); background:#fafaf7; color:var(--muted); margin-left:6px; }
   .badge.review { background:#fdf4e7; border-color:#e8cfa6; color:#6d4310; }
   .badge.retract { background:#fbeceb; border-color:#edc3bf; color:#7d2b22; }
+  .badge.section { background:#eaf2ea; border-color:#bfd6c0; color:#2d5531; text-transform:uppercase;
+                   letter-spacing:.04em; font-size:10.5px; }
+  .where { font-size:13px; color:var(--muted); margin:8px 0 -2px; }
+  .licence { font-size:12px; margin-top:6px; opacity:.8; }
   .note { font-size:13.5px; margin:6px 0; }
   .note.high { color:#7d2b22; } .note.medium { color:#6d4310; } .note.low { color:var(--muted); }
 
@@ -89,6 +93,9 @@
     :root:not([data-theme="light"]) textarea { background:#1b1b1f; color:var(--ink); }
     :root:not([data-theme="light"]) kbd { background:#26262b; }
     :root:not([data-theme="light"]) .badge { background:#26262b; }
+    :root:not([data-theme="light"]) .badge.review { background:#2e2614; border-color:#55492a; color:#d9bb84; }
+    :root:not([data-theme="light"]) .badge.retract { background:#30191a; border-color:#5c3230; color:#e2a49c; }
+    :root:not([data-theme="light"]) .badge.section { background:#1b2a1d; border-color:#33513a; color:#9ccda4; }
     :root:not([data-theme="light"]) .banner.info { background:#1c2838; border-color:#2f4466; }
   }
 </style>
@@ -179,15 +186,29 @@ function paperBlock(e) {
     e.is_review ? '<span class="badge review">review, not a primary study</span>' : '',
     (e.warnings||[]).some(w => /retract|correction|concern/i.test(w.text)) ? '<span class="badge retract">flagged</span>' : '',
     ctx.found_in === 'title' ? '<span class="badge">quote is the title</span>' : '',
+    // Where in the paper the quote is. A sentence from the methods is a measurement; the
+    // same words in a discussion are a comment on someone else's measurement.
+    ctx.found_in === 'fulltext' ? `<span class="badge section">${esc(ctx.section_kind)}</span>` : '',
+    ctx.found_in === 'abstract' && e.full_text && e.full_text.held
+      ? '<span class="badge">abstract, though the full text is here</span>' : '',
   ].join('');
   const warnings = (e.warnings||[]).map(w => `<div class="note ${esc(w.level)}">${w.level==='high'?'⚠ ':''}${esc(w.text)}</div>`).join('');
   const body = ctx.highlighted
     ? `${esc(ctx.before)}<mark>${esc(ctx.quote)}</mark>${esc(ctx.after)}`
     : esc(ctx.after || ctx.quote);
-  // A title quote still needs its abstract to be judged against.
+  // A title or body quote still needs its abstract to be judged against: what the paper
+  // concluded is the thing a methods sentence is being read against.
   const extra = ctx.abstract
-    ? `<div class="meta" style="margin-top:8px">The abstract of the same paper:</div>
-       <div class="abstract">${esc(ctx.abstract)}</div>` : '';
+    ? `<details${ctx.found_in === 'title' ? ' open' : ''}>
+         <summary>The abstract of the same paper</summary>
+         <div class="abstract">${esc(ctx.abstract)}</div></details>` : '';
+  const where = ctx.found_in === 'fulltext'
+    ? `<div class="where">From the full text · <b>${esc(ctx.section_path || ctx.section_kind)}</b>${
+        ctx.truncated ? ` · showing the paragraphs around the quote, of ${
+          Number(ctx.section_chars).toLocaleString()} characters in this section` : ''}</div>` : '';
+  const ft = e.full_text || {};
+  const licence = ctx.found_in === 'fulltext' && ft.licence
+    ? `<div class="meta licence">${esc(ft.licence)}</div>` : '';
   return `<div class="paper">
     <h3>${esc(e.title || '(no title)')}${badges}</h3>
     <div class="cite">PMID <a href="${esc(e.url)}" target="_blank" rel="noopener">${esc(e.pmid)}</a>
@@ -195,7 +216,9 @@ function paperBlock(e) {
       · ${esc((e.species||[]).join(', '))}</div>
     ${warnings}
     ${ctx.note ? `<div class="note medium">${esc(ctx.note)}</div>` : ''}
+    ${where}
     <div class="abstract${ctx.highlighted ? '' : ' unplaced'}">${body}</div>
+    ${licence}
     ${extra}
   </div>`;
 }

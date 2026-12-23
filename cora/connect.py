@@ -197,6 +197,7 @@ def search(conn, query: str, topic_keys: list[str] | None = None,
 
 SECTION_KINDS = ("introduction", "methods", "results", "discussion", "other")
 MAX_READ_CHARS = 60_000
+MIN_USEFUL_SNIPPET = 200   # below this a section is reported as omitted, not returned in slivers
 
 
 def read_paper(conn, pmid: str, kind: str | None = None, query: str | None = None,
@@ -206,6 +207,11 @@ def read_paper(conn, pmid: str, kind: str | None = None, query: str | None = Non
     `kind` narrows to introduction / methods / results / discussion. `query` orders the
     sections by relevance and trims each to the part that matches, for when the whole
     paper will not fit in the conversation.
+
+    `max_chars` is a ceiling on the body text returned, reported back as `chars_budget`.
+    The last section can run a sentence past it: a trimmed passage is cut at a sentence
+    boundary so that a quote copied from it still passes the gate, and that matters more
+    than hitting the number exactly.
     """
     pmid = str(pmid or "").strip()
     if not pmid:
@@ -250,17 +256,20 @@ def read_paper(conn, pmid: str, kind: str | None = None, query: str | None = Non
         scored.sort(key=lambda x: (-x[0], x[1]))
         chosen = [s for _, _, s in scored]
 
+    # The budget is the caller's context window, so it is a ceiling, not a target. A
+    # snippet has a useful minimum width, but that minimum must never be spent past the
+    # ceiling: with a 56-section paper, a 600-character floor applied per section once the
+    # budget was gone returned 31,000 characters against a 6,000 request.
     budget = max(2_000, min(int(max_chars), MAX_READ_CHARS))
-    out, used, dropped = [], 0, 0
+    out, used = [], 0
     for s in chosen:
         text = s["text"]
         if used + len(text) > budget:
-            if query:
-                text = retrieve.snippet(text, query, max(600, budget - used))
-            else:
-                text = text[: max(0, budget - used)]
-            if len(text) < 200:
-                dropped += 1
+            room = budget - used
+            if room < MIN_USEFUL_SNIPPET:
+                continue
+            text = retrieve.snippet(text, query, room) if query else text[:room]
+            if len(text) < MIN_USEFUL_SNIPPET:
                 continue
             out.append({"kind": s["kind"], "path": s["path"], "text": text,
                         "complete": False, "section_chars": len(s["text"])})
@@ -279,7 +288,8 @@ def read_paper(conn, pmid: str, kind: str | None = None, query: str | None = Non
         "n_sections": len(sections),
         "chars_total": sum(len(s["text"]) for s in sections),
         "chars_returned": used,
-        "sections_omitted": dropped + max(0, len(chosen) - len(out)),
+        "chars_budget": budget,
+        "sections_omitted": len(chosen) - len(out),
         "sections": out,
         "how_to_quote": "Copy a span from a section's `text` exactly. Cora checks it against "
                         "the same stored text, and records which section it came from - a "

@@ -7,12 +7,16 @@
 you already have — the citation gate is the same in all three.*
 
 Cora points at one research question at a time — a **topic** — and drafts one *hypothesis
-card* at a time from real PubMed abstracts about the animals that solved it, then checks the
-card twice before it can be believed:
+card* at a time from real papers about the animals that solved it, then checks the card
+twice before it can be believed:
 
 1. **Every quote goes through a mechanical citation gate.** The PMID must exist in the local
-   corpus and the quote must be an exact (normalized) substring of that abstract. Whatever
-   fails is deleted *and counted*.
+   corpus and the quote must be an exact (normalized) substring of what Cora holds of that
+   paper — its abstract, and its **full text** where PubMed Central serves it (about half
+   the corpus). Whatever fails is deleted *and counted*. Each surviving quote is stamped
+   with the section it was found in, by the gate, not by the model: a sentence from the
+   methods is a measurement, the same words in a discussion are a comment on someone
+   else's measurement, and the card says which it is.
 2. **The pattern line goes through a strength check.** Strong or causal words that none of
    the verified quotes use are flagged mechanically, then an independent judge on a
    *different model* than the drafter decides whether the pattern is supported and whether
@@ -66,9 +70,10 @@ health; Cora is not a tool for making anything more dangerous.
 | Full panel + AnAge | Done: all eight aging species are that topic's panel; `cora anage` loads the AnAge table (4,645 species) and `cora species` shows each panel species' maximum longevity with its data quality, sample size and specimen origin, body mass, and a naive longevity quotient. AnAge covers lifespan only, so it backs the `aging` topic; the other topics have no trait table yet and say so |
 | Topic packs | Done: five built-in topics (aging, regeneration, cancer resistance, low-oxygen tolerance, hibernation) plus custom topics. One PubMed query per (topic, species) pair; abstracts, cards, findings and convergence are all scoped to the topics you enable; `cora topics` picks them; a pre-topics database is migrated to `aging` without re-downloading anything |
 | Graph-lite convergence | Done: `cora graph build` turns every abstract into gate-verified **findings** (species × mechanism × tier × direction, verbatim quote, primary vs review); `cora graph converge` ranks mechanisms by independent lineages with a **permutation p-value**; cards carry computed convergence for the mechanisms their pattern names. First real run: broad mechanisms reach all five lineages but **none beats the null**, which is the honest answer for lexicon matches over abstracts |
-| Connector (MCP) | Done: `cora connect` exposes Cora as an MCP server, so the assistant you already pay for drafts the cards and Cora still decides what survives. 13 tools; runs on your machine against your own database. Every connector card is flagged until *you* record an independent verdict (`cora check`), because the drafting model cannot grade its own work. Retried submissions are counted separately so a rejected citation cannot flatter the fabrication rate. Design note: `docs/Cora-Connector.md` |
+| Connector (MCP) | Done: `cora connect` exposes Cora as an MCP server, so the assistant you already pay for drafts the cards and Cora still decides what survives. 15 tools, including `read_paper` and `search_passages` so the caller can read the methods and results rather than only the abstract; runs on your machine against your own database. Every connector card is flagged until *you* record an independent verdict (`cora check`), because the drafting model cannot grade its own work. Retried submissions are counted separately so a rejected citation cannot flatter the fabrication rate. Design note: `docs/Cora-Connector.md` |
 | Review page | Done: `/review` in the web UI and `cora review` in the terminal. Each quote is highlighted **inside its own abstract**, with the paper's type, retraction flags, age and what the gate deleted. The highlight is tied to the citation gate itself, so it marks exactly what Cora verified or nothing at all — never a guessed span. Verdicts recorded here are the user's own |
-| Tests | 217 passing on Python 3.10–3.13; no network, no credentials. GitHub Actions runs them on every pull request and every push to `main` |
+| Full text (PMC) | Done: `cora fulltext` fetches the body of every paper PubMed Central serves and stores it by section. On the aging corpus that is **360 of 669 papers (54%), 14.4M characters across 5,975 sections** — about 25× the text of an abstract per paper. The gate reads it, so a card can quote a sample size or a control instead of a conclusion, and `quote_not_in_paper` is only ever said of a paper whose body Cora actually holds. `read_paper` and `search_passages` let a connector caller read the methods and search inside the papers. Full text is stored **locally only**: most of these papers carry no open licence |
+| Tests | 274 passing on Python 3.10–3.13; no network, no credentials. GitHub Actions runs them on every pull request and every push to `main` |
 | One-command setup | `cora setup` picks topics on first run, then runs PubMed ingest, AnAge, graph build and a canary check, reports each step, and is safe to re-run. Re-run: about 1 second |
 | Real-data checks | November 2026, all five topics against live PubMed: **6,553 unique abstracts** over 34 topic/species pairs (aging 662, regeneration 3,593, hibernation 1,535, low-oxygen 558, cancer resistance 422; a paper two topics both find is stored once), **34,732 findings with 0 dropped by the gate**, canaries 96 of 96 known-bad caught and 20 of 20 known-good passed. A fresh **aging-only** install reproduces at 662 abstracts / 1,717 findings, 0 dropped, canaries 95 of 95 — and still **no mechanism beats the null** (lowest permutation p = 0.49). (Findings are per paper *and* species, so the same topic yields more of them inside a multi-topic corpus, where a paper can carry species links from another topic's panel; the aging-only figure is the reproducible one.) A fresh single-topic install takes about 3 minutes of PubMed fetching; a re-run about 1 second. Reviewing the new lexicons on those abstracts found and fixed two real bugs (below). AnAge 4,645 rows. Mock cards gate cleanly in every topic |
 | Lexicon review (the new topics) | Sampling real findings for all 19 new mechanism keys found two defects, both fixed: (1) a negation in **one clause** marked the whole sentence negative — "AMPK increased in adipose tissue, *but* not in liver" was recorded as a negative result for adipose tissue; tier and direction are now read from the clauses that name the mechanism, which cut mixed-sentence negatives from 45% to 27% of all negatives, the remainder being genuine; (2) a bare "nitrogen balance" pattern matched brain glutamine metabolism, not muscle sparing. The four new lexicons stay **beta** until they have been used |
@@ -113,10 +118,11 @@ It runs on your machine against your own `data/cora.db`, so your cards persist.
 ```bash
 pip install -e ".[dev]"   # the connector's SDK is included; `.[mcp]` installs just it
 cora setup                # pick your topics and fetch the abstracts
+cora fulltext             # the methods and results too, for the ~half of papers PMC serves
 cora connect              # speaks MCP over stdio - your assistant starts this for you
 ```
 
-Thirteen tools: `search_corpus`, `submit_card`, `list_cards`, `show_card`, `human_check`,
+Fifteen tools: `search_corpus`, `submit_card`, `list_cards`, `show_card`, `human_check`,
 `record_feedback`, `export_card`, `list_topics`, `set_topics`, `convergence`, `run_recheck`,
 `corpus_status`, `metrics_summary`.
 
@@ -149,12 +155,15 @@ cora check <id> yes equal --note "read the methods; n=6"
 #               supported: yes|partial|no   strength: weaker|equal|stronger
 ```
 
-The review page shows **each quote highlighted inside the abstract it came from**, so you
-can see what the sentence before and after it say. That is the failure the citation gate
+The review page shows **each quote highlighted inside the text it came from** — the
+abstract, or the surrounding paragraphs of its own section when the quote is from the full
+text — so you can see what the sentences before and after it say. That is the failure the citation gate
 cannot catch: a quote can be word-perfect and still misleading. It also tells you, next to
 each paper, the things that change what a quote is worth — whether it is a review rather
 than a primary study, whether it has been retracted or corrected, how old it is, whether
-the quote was taken from the title — and what the gate deleted before you saw the card.
+the quote was taken from the title, which section of the paper it came from, and whether a
+quote from the abstract was a choice or all the text there was — and what the gate deleted
+before you saw the card.
 
 Two questions, keyboard shortcuts `1`–`6`, `s` to skip, `Enter` to record.
 
@@ -229,6 +238,9 @@ cora init                        # creates data/cora.db, prints the drafter/judg
 cora ingest                      # PubMed abstracts for every (topic, species) pair of the enabled topics
 cora ingest --topic regeneration # one topic only
 cora ingest --species naked_mole_rat ocean_quahog rockfish   # or a subset of species
+cora fulltext                    # PubMed Central full text for the stored papers, by section
+cora fulltext --status           # what is stored, and what PMC has nothing for
+cora fulltext --refresh          # re-fetch, including the papers PMC had nothing for last time
 cora anage                       # download AnAge (HAGR) lifespan records and print the panel table
 cora species                     # the panel: docs, AnAge max longevity + quality/sample/origin, body mass, naive LQ
 cora canary                      # prove the gate catches known-bad citations on the real corpus
@@ -277,8 +289,15 @@ is not science.
 | `NCBI_API_KEY` | unset | raises the E-utilities rate limit from 3 to 10 requests/s |
 | `NCBI_EMAIL` | unset | passed to E-utilities if set; never defaulted |
 
-**Data.** Abstracts and raw XML snapshots live in `data/` and are git-ignored, because
-PubMed abstracts carry no per-record reuse license. `data/manifest.json` records the PMIDs, the exact
+**Data.** Abstracts, full text and raw XML snapshots live in `data/` and are git-ignored,
+because PubMed abstracts carry no per-record reuse license.
+
+**Full text and licensing.** Most PubMed Central articles that serve a body carry *no* open
+licence — they are deposited under publisher or funder agreements, readable in PMC but all
+rights reserved (on the aging corpus, 289 of 360 are open-licensed, 71 are not). So full
+text is fetched to your machine and never committed or redistributed; each paper's licence
+is stored and shown wherever its text is read. What leaves Cora is what always left it: a
+short verified quote with its citation, now with the section it came from. `data/manifest.json` records the PMIDs, the exact
 query and the download date per topic/species pair. The committed copy is the `aging`
 corpus; your own `cora setup` runs extend it locally with the topics you enable. A manifest
 written before topics existed is still read for `aging`, so an existing install
@@ -293,10 +312,10 @@ panel entry such as *Sebastes* takes the longest-lived species in the genus and 
 
 ```
 [id]  pattern (one line: a pattern the abstracts support, not a finding)
-  quote   "verbatim span"  - PMID · title          <- what the citation gate verifies
+  quote   "verbatim span"  - PMID · section · title <- what the citation gate verifies
   against strongest objection
   vs      nearest existing paper
-  band    N verified quotes · N abstracts · N species · abstract-only   <- computed, ordinal
+  band    N verified quotes · N papers · N species · full text (methods)  <- computed, ordinal
   check   pass (judge): supported=yes strength=equal   |   FAIL [stronger]: rationale
   why     which steering rule surfaced it
   flags   sparse species, too few quotes, pattern check failed, ...

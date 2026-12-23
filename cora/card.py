@@ -192,7 +192,8 @@ def render_tight(card: Card, docs_by_pmid: dict[str, dict]) -> str:
     if card.draft.evidence:
         e = max(card.draft.evidence, key=lambda x: len(x.quote))
         title = docs_by_pmid.get(e.pmid, {}).get("title", "")
-        lines.append(f'  quote   "{e.quote}"  - PMID {e.pmid}{(" · " + title[:70]) if title else ""}')
+        where = f" · {e.found_in}" if e.found_in and e.found_in != "abstract" else ""
+        lines.append(f'  quote   "{e.quote}"  - PMID {e.pmid}{where}{(" · " + title[:70]) if title else ""}')
     else:
         lines.append("  quote   (none survived the gate)")
     lines.append(f"  against {card.draft.objection}")
@@ -230,6 +231,8 @@ def export_draft(card: Card, docs_by_pmid: dict[str, dict]) -> str:
         cite = f"(PMID {e.pmid}"
         if d.get("pub_year"):
             cite += f", {d['pub_year']}"
+        if e.found_in and e.found_in not in ("abstract", "title"):
+            cite += f", {e.found_in}"
         cite += ")"
         sentences.append(f'"{e.quote}" {cite}')
     sentences.append(f"Strongest objection: {card.draft.objection}")

@@ -54,8 +54,11 @@ DROP = {
 # Blocks whose text is a sentence worth keeping, but which are not <p>.
 CAPTION_OF = {"fig", "table-wrap", "boxed-text", "supplementary-material"}
 
+# Children that are their own paragraph or heading, not words inside a sentence.
+BLOCK = {"p", "title", "sec", "list", "list-item", "disp-quote", "statement", "def-list",
+         "def-item", "term", "def", "caption", "abstract"}
+
 _WS = re.compile(r"[ \t\r\f\v]+")
-_NL = re.compile(r"\n{3,}")
 
 # Canonical section kinds. JATS `sec-type` is free text in practice ("materials|methods",
 # "methods", "MM", missing entirely), so the title is checked too.
@@ -138,8 +141,54 @@ def efetch_pmc(pmcids: list[str]) -> str:
 
 
 def _clean(text: str) -> str:
-    """Collapse runs of spaces, keep paragraph breaks."""
-    return _NL.sub("\n\n", _WS.sub(" ", text or "").replace(" \n", "\n").replace("\n ", "\n")).strip()
+    """One block's text as a single paragraph.
+
+    Every whitespace run collapses to one space, newlines included: a line break inside a
+    paragraph is how the XML was typed, not something the author meant. Paragraph
+    structure comes from joining blocks with a blank line, not from whitespace found
+    inside one - which keeps a sentence on one line for a reader, and keeps the stored
+    text predictable for the window the review page cuts around a quote.
+    """
+    out = _WS.sub(" ", (text or "").replace("\n", " ").replace("\r", " "))
+    # Dropping citation markers leaves the brackets that held them: "Migrate v. 3.5.1 []"
+    # and, where five references were cited at once, "(; ; ; ; )". A bracket pair holding
+    # nothing but separators held only markers, so it goes with them. One holding words or
+    # digits - "(Table 2)", "(see Methods)" - is untouched.
+    out = _EMPTY_BRACKETS.sub("", out)
+    return _WS.sub(" ", out).strip()
+
+
+_EMPTY_BRACKETS = re.compile(r"\s*[\[(]\s*[,;:\u2012-\u2015\s]*[\])]")
+
+
+def _is_ref_marker(el: ET.Element, tag: str) -> bool:
+    """A citation marker rather than words: `<xref ref-type="bibr">58</xref>`.
+
+    Rendered, these are superscripts a reader's eye skips. Inlined into the text they weld
+    onto the preceding word - "The Petersen method ... was used58." - which is verbatim and
+    still looks like a typo to anyone reading the quote. Only numeric markers are dropped:
+    an xref whose text is words ("see previously reported values") is part of the sentence.
+    """
+    if tag == "xref":
+        # Only a bibliographic marker is noise. "Table 2" and "Fig. 3" are cross-references
+        # whose number is the content: dropping it leaves "(Table )".
+        return el.get("ref-type") == "bibr"
+    if tag != "sup":
+        return False
+    inner = "".join(el.itertext()).strip()
+    if not inner or not re.fullmatch(r"[\d\s,;\u2012-\u2015\[\]()-]+", inner):
+        return False
+    # A superscript number followed straight by a letter is part of the word, not a
+    # marker: `<sup>14</sup>C` is carbon-14, and dropping it leaves "C was traced".
+    return not (el.tail or "")[:1].isalpha()
+
+
+def _needs_gap(parts: list[str]) -> bool:
+    """True when the text so far does not already end in whitespace."""
+    for chunk in reversed(parts):
+        if chunk:
+            return not chunk[-1].isspace()
+    return False
 
 
 def _block_text(el: ET.Element) -> str:
@@ -153,8 +202,20 @@ def _block_text(el: ET.Element) -> str:
         parts.append(el.text)
     for child in el:
         tag = child.tag.split("}")[-1]
-        if tag not in DROP:
+        if _is_ref_marker(child, tag):
+            if child.tail:
+                parts.append(child.tail)   # the sentence continues; only the marker goes
+            continue
+        if tag not in DROP and tag not in CAPTION_OF:
+            # Inline children (italic, bold, sup) must join with nothing, or words break
+            # apart. Block children must not: a caption's <title> run straight onto its
+            # <p> reads as "...MHC-I gene families.Schematic diagram of..." - one sentence
+            # in the stored text, two in the paper.
+            if tag in BLOCK and _needs_gap(parts):
+                parts.append(" ")
             parts.append(_block_text(child))
+            if tag in BLOCK:
+                parts.append(" ")    # and after it, for the text that follows the block
         if child.tail:
             parts.append(child.tail)
     return "".join(parts)
@@ -163,7 +224,25 @@ def _block_text(el: ET.Element) -> str:
 def _caption(el: ET.Element) -> str:
     """A figure's or table's caption - a real sentence about the data, unlike the table."""
     cap = el.find("caption")
-    return _clean(_block_text(cap)) if cap is not None else ""
+    if cap is None:
+        return ""
+    return _clean(_PANEL.sub("", _block_text(cap)))
+
+
+# A caption's panel markers ("a Genomic organization... b Phylogenetic tree...") are
+# <bold>a</bold> in the XML. Left in, a caption block starts with a stray letter.
+_PANEL = re.compile(r"(?:(?<=^)|(?<=[.!?] ))([a-z])\s+(?=[A-Z(])")
+
+
+def _captions_under(el: ET.Element) -> list[str]:
+    """Every figure/table caption at any depth below this element, in document order."""
+    out = []
+    for tag in CAPTION_OF:
+        for fig in el.iter(tag):
+            cap = _caption(fig)
+            if cap:
+                out.append(cap)
+    return out
 
 
 def section_kind(sec_type: str, title: str) -> str:
@@ -198,6 +277,7 @@ def _walk(sec: ET.Element, trail: list[str], out: list[dict], inherited: str) ->
             t = _clean(_block_text(child))
             if t:
                 blocks.append(t)
+            blocks.extend(_captions_under(child))
         elif tag in CAPTION_OF:
             cap = _caption(child)
             if cap:
@@ -231,6 +311,7 @@ def parse_article(art: ET.Element) -> dict:
                 t = _clean(_block_text(child))
                 if t:
                     loose.append(t)
+                loose.extend(_captions_under(child))
             elif tag in CAPTION_OF:
                 cap = _caption(child)
                 if cap:

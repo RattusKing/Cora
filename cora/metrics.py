@@ -99,7 +99,12 @@ def compute(conn, topic_keys: list[str] | None = None) -> dict:
             "docs_by_topic": db.count_docs_by_topic(conn),
             "total_docs": db.count_docs(conn, tks),
             "total_docs_all_topics": db.count_docs(conn),
+            "full_text": db.fulltext_stats(conn, tks),
         },
+        # Where the quotes on stored cards actually came from. A card quoting a methods
+        # section is a different claim from one quoting a conclusion, and this is the only
+        # number that says whether the full text is being used or merely held.
+        "evidence_depth": _evidence_depth(conn),
         "cards": {"total": n_cards, "grounded": n_grounded, "duplicates": n_dupes},
         "gate": {
             "items": g["items"], "passed": g["passed"], "failed": g["failed"],
@@ -117,4 +122,34 @@ def compute(conn, topic_keys: list[str] | None = None) -> dict:
             "feedback": ledger.feedback_counts(conn),
             "checkins": checkins,
         },
+    }
+
+
+def _evidence_depth(conn) -> dict:
+    """Where the quotes on stored cards were found, counted over every card.
+
+    Cards written before full text existed carry no `found_in`; they are counted as
+    `unrecorded` rather than silently folded into `abstract`, because Cora does not know
+    which they were and guessing would overstate how much of the corpus has been read in
+    depth.
+    """
+    from . import ledger
+
+    counts: dict[str, int] = {}
+    cards_with_body = 0
+    for row in ledger.list_cards(conn, include_archived=True, limit=100000):
+        body = False
+        for e in row["card"].draft.evidence:
+            key = e.found_in or "unrecorded"
+            counts[key] = counts.get(key, 0) + 1
+            body = body or key not in ("abstract", "title", "unrecorded")
+        cards_with_body += body
+    total = sum(counts.values())
+    return {
+        "quotes_by_section": dict(sorted(counts.items(), key=lambda kv: -kv[1])),
+        "quotes": total,
+        "cards_quoting_full_text": cards_with_body,
+        "share_from_full_text": (
+            sum(v for k, v in counts.items() if k not in ("abstract", "title", "unrecorded")) / total
+        ) if total else 0.0,
     }

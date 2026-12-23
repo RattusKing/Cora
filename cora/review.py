@@ -310,6 +310,36 @@ def _paper_warnings(doc: dict) -> list[dict]:
     return out
 
 
+_NO_FULLTEXT = {
+    "not_in_pmc": "not in PubMed Central - the abstract is all Cora can hold, so an "
+                  "abstract-only quote here is the only kind available",
+    "no_body": "in PubMed Central as metadata only - the publisher deposited no body text, "
+               "so an abstract-only quote here is the only kind available",
+}
+
+
+def _fulltext_note(doc: dict) -> dict:
+    """Whether Cora holds this paper's body, and under what licence."""
+    from . import pmc
+
+    ft = doc.get("fulltext") or {}
+    sections = doc.get("sections") or []
+    if not sections:
+        return {
+            "held": False,
+            "note": _NO_FULLTEXT.get(ft.get("status", ""),
+                                     "not fetched yet - `cora fulltext` looks for it"),
+        }
+    return {
+        "held": True,
+        "sections": sorted({s["kind"] for s in sections}),
+        "chars": sum(len(s["text"]) for s in sections),
+        "licence": pmc.licence_label(bool(ft.get("open_licence")), ft.get("licence_href") or "",
+                                     ft.get("licence_text") or ""),
+        "open_licence": bool(ft.get("open_licence")),
+    }
+
+
 def card_for_review(conn, card_id: str) -> dict:
     """Everything a person needs to judge one card, and nothing that would nudge them."""
     card = ledger.get(conn, card_id)
@@ -333,6 +363,9 @@ def card_for_review(conn, card_id: str) -> dict:
             "is_review": graph.classify_pub_types(doc.get("pub_types")) == "review",
             "warnings": _paper_warnings(doc),
             "context": quote_in_context(item.quote, doc),
+            # What Cora holds of this paper, so the reader knows whether an abstract-only
+            # quote was a choice or the only thing there was.
+            "full_text": _fulltext_note(doc),
         })
 
     strong = strong_words_in(card.draft.pattern)
@@ -455,7 +488,7 @@ def render_card(card: dict, width: int = 96, colour: bool = False) -> str:
     """The same review, for a terminal. Same facts, same order, no model."""
     bold, dim, mark, off = ("\033[1m", "\033[2m", "\033[7m", "\033[0m") if colour else ("", "", "", "")
     lines = [f"{bold}{_wrap(card['pattern'], width, '')}{off}",
-             f"{dim}card {card['id']} · {card['status']} · {card['evidence_band']}{off}", ""]
+             f"{dim}{_wrap(f'card {card['id']} · {card['status']} · {card['evidence_band']}', width, '')}{off}", ""]
     sl = card["strong_language"]
     # The strength note describes a word search over the quotes. With no quotes it would
     # end "read the quotes and decide" under a card that has none.
@@ -472,6 +505,11 @@ def render_card(card: dict, width: int = 96, colour: bool = False) -> str:
         for w in e["warnings"]:
             lines.append(f"    {'!!' if w['level'] == 'high' else '!'} {_wrap(w['text'], width - 7, '       ')}")
         ctx = e["context"]
+        if ctx.get("found_in") == "fulltext":
+            tail = (f" (paragraphs around the quote, of {ctx['section_chars']:,} characters)"
+                    if ctx.get("truncated") else "")
+            where = f"from the full text · {ctx.get('section_path') or ctx.get('section_kind')}{tail}"
+            lines.append(f"    {dim}{_wrap(where, width - 6, '      ')}{off}")
         if ctx.get("note"):
             lines.append(f"    {dim}{_wrap(ctx['note'], width - 6, '      ')}{off}")
         body = f"{ctx['before']}{mark}{ctx['quote']}{off}{ctx['after']}" if ctx["highlighted"] \

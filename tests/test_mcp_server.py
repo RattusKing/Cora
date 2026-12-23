@@ -58,8 +58,15 @@ def test_handshake_lists_every_tool_with_a_description(db_file):
     assert "DATA" in (init.instructions or "")  # the injection warning reaches the caller
 
     names = {t.name for t in tools}
-    assert {"search_corpus", "submit_card", "human_check", "export_card"} <= names
-    assert len(names) == 13
+    assert {"search_corpus", "submit_card", "human_check", "export_card",
+            "read_paper", "search_passages"} <= names
+    # Every connector function is reachable over the wire. Asserting the set rather than a
+    # count means adding a tool to connect.py without exposing it fails here, and adding
+    # one properly does not need this number edited. `search` is named `search_corpus` to
+    # the caller, so it is the one rename to account for.
+    from cora import connect
+
+    assert names == (set(connect.HANDLERS) - {"search"}) | {"search_corpus"}
     for t in tools:
         assert t.description and len(t.description) > 30, f"{t.name} has no useful description"
     submit = next(t for t in tools if t.name == "submit_card")
