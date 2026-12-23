@@ -45,7 +45,7 @@ class CheckBody(BaseModel):
 
 
 def _doc_meta(conn, card) -> dict[str, dict]:
-    docs = db.docs_by_pmid(conn, [e.pmid for e in card.draft.evidence])
+    docs = db.docs_by_pmid(conn, [e.pmid for e in card.draft.evidence], fulltext=False)
     return {
         p: {"title": d.get("title"), "pub_year": d.get("pub_year"), "species": d.get("species", []), "journal": d.get("journal"), "flags": d.get("flags", [])}
         for p, d in docs.items()
@@ -169,7 +169,7 @@ def create_app(db_path: str | None = None, recheck_runner=None) -> FastAPI:
             name = type(e).__name__
             status = 401 if ("Authentication" in name or "PermissionDenied" in name) else 502
             raise HTTPException(status_code=status, detail=f"model call failed: {e}")
-        docs = db.docs_by_pmid(c, [e.pmid for e in card.draft.evidence])
+        docs = db.docs_by_pmid(c, [e.pmid for e in card.draft.evidence], fulltext=False)
         out = {"card": card.model_dump(), "tight": render_tight(card, docs), "docs": _doc_meta(c, card)}
         c.close()
         return out
@@ -182,7 +182,9 @@ def create_app(db_path: str | None = None, recheck_runner=None) -> FastAPI:
         out = []
         for r in rows:
             card = r["card"]
-            docs = db.docs_by_pmid(c, [e.pmid for e in card.draft.evidence])
+            # A listing: titles and years only. `render_tight` reads the stamped
+            # section off the card itself, so it needs no body text here.
+            docs = db.docs_by_pmid(c, [e.pmid for e in card.draft.evidence], fulltext=False)
             out.append(
                 {
                     "card": card.model_dump(), "state": r["state"], "duplicate_of": r["duplicate_of"], "expanded": r["expanded"],

@@ -119,11 +119,17 @@ def snippet(text: str, query: str, width: int = SNIPPET) -> str:
         score = len(q & set(tokenize(window)))
         if score > best_score:
             best, best_score = start, score
-    cut = text[max(0, best - 60) : best + width]
-    # Trim to a boundary so the snippet starts and ends on whole words.
-    head = re.search(r"(?:\n\n|(?<=[.!?]) )", cut[:200])
-    if head:
-        cut = cut[head.end():]
+    start = max(0, best - 60)
+    cut = text[start : best + width]
+    # Trim to a boundary so the snippet starts and ends on whole words - but only when
+    # the cut really does start mid-sentence. Trimming unconditionally threw away the
+    # opening sentence even when the window began at the start of the section, which is
+    # exactly where the best match often is: a search for "fibroblasts isolated naked
+    # mole-rats" returned a passage containing none of those words.
+    if start > 0:
+        head = re.search(r"(?:\n\n|(?<=[.!?]) )", cut[:200])
+        if head:
+            cut = cut[head.end():]
     tail = max(cut.rfind(". "), cut.rfind("\n\n"))
     if tail > width // 2:
         cut = cut[: tail + 1]

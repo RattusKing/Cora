@@ -185,18 +185,44 @@ def _is_ref_marker(el: ET.Element, tag: str) -> bool:
     still looks like a typo to anyone reading the quote. Only numeric markers are dropped:
     an xref whose text is words ("see previously reported values") is part of the sentence.
     """
+    inner = "".join(el.itertext()).strip()
+    numeric = bool(inner) and re.fullmatch(r"[\d\s,;\u2012-\u2015\[\]()-]+", inner) is not None
     if tag == "xref":
         # Only a bibliographic marker is noise. "Table 2" and "Fig. 3" are cross-references
-        # whose number is the content: dropping it leaves "(Table )".
-        return el.get("ref-type") == "bibr"
+        # whose number is the content: dropping it leaves "(Table )". And in an
+        # author-year journal the marker's own text is the citation - dropping
+        # "Austad (2010)" from "As Austad (2010) noted" leaves "As noted".
+        return el.get("ref-type") == "bibr" and numeric
     if tag != "sup":
         return False
-    inner = "".join(el.itertext()).strip()
-    if not inner or not re.fullmatch(r"[\d\s,;\u2012-\u2015\[\]()-]+", inner):
+    # A superscript is a citation marker when it WRAPS one. A bare numeric superscript
+    # is an exponent, a unit power or an isotope - and deleting those rewrites the
+    # measurements this whole feature exists to surface: "2 x 10^6 cells per ml in 25
+    # cm^2 flasks" became "2 x 10 cells per ml in 25 cm flasks", stored as verbatim and
+    # then gate-verified as a quotable methods sentence.
+    if any(child.tag.split("}")[-1] == "xref" for child in el):
+        return True
+    # A bare superscript listing several numbers is a run of references: an exponent is
+    # one number, never "12,13".
+    # Digits on BOTH sides: "12,13" and "12-15" are reference runs, while the leading
+    # minus of "10^-6" is part of one number.
+    return numeric and bool(re.search(r"\d\s*[-,;\u2012-\u2015]\s*\d", inner))
+
+
+def _is_exponent(el: ET.Element, tag: str, parts: list[str]) -> bool:
+    """A kept numeric superscript that raises the thing before it to a power.
+
+    Flattened into running text, "10<sup>6</sup>" reads as "106" - a number a thousand
+    times too small, in exactly the methods sentences a person is being asked to judge.
+    A caret says what the markup said. An isotope prefix is the other way round
+    (`<sup>14</sup>C`), and takes no caret.
+    """
+    if tag != "sup" or (el.tail or "")[:1].isalpha():
         return False
-    # A superscript number followed straight by a letter is part of the word, not a
-    # marker: `<sup>14</sup>C` is carbon-14, and dropping it leaves "C was traced".
-    return not (el.tail or "")[:1].isalpha()
+    if not re.fullmatch(r"[-\u2012-\u2015+]?\d+", "".join(el.itertext()).strip()):
+        return False
+    before = next((c for c in reversed(parts) if c), "")
+    return bool(before) and (before[-1].isdigit() or before[-1].isalpha())
 
 
 def _needs_gap(parts: list[str]) -> bool:
@@ -229,6 +255,8 @@ def _block_text(el: ET.Element) -> str:
             # in the stored text, two in the paper.
             if tag in BLOCK and _needs_gap(parts):
                 parts.append(" ")
+            if _is_exponent(child, tag, parts):
+                parts.append("^")
             parts.append(_block_text(child))
             if tag in BLOCK:
                 parts.append(" ")    # and after it, for the text that follows the block
@@ -242,12 +270,34 @@ def _caption(el: ET.Element) -> str:
     cap = el.find("caption")
     if cap is None:
         return ""
-    return _clean(_PANEL.sub("", _block_text(cap)))
+    return _clean(_strip_panel_labels(cap))
 
 
-# A caption's panel markers ("a Genomic organization... b Phylogenetic tree...") are
-# <bold>a</bold> in the XML. Left in, a caption block starts with a stray letter.
-_PANEL = re.compile(r"(?:(?<=^)|(?<=[.!?] ))([a-z])\s+(?=[A-Z(])")
+def _strip_panel_labels(cap: ET.Element) -> str:
+    """A caption's text without its panel markers.
+
+    "a Genomic organization... b Phylogenetic tree..." are <bold>a</bold> in the XML.
+    Reading them off the markup rather than guessing from the letters means a caption
+    sentence that legitimately starts with "a" keeps it.
+    """
+    parts: list[str] = []
+    if cap.text:
+        parts.append(cap.text)
+    for child in cap:
+        tag = child.tag.split("}")[-1]
+        inner = "".join(child.itertext()).strip()
+        is_panel = tag in ("bold", "italic", "label") and re.fullmatch(r"[a-z][).]?", inner)
+        if not is_panel:
+            if tag in BLOCK and _needs_gap(parts):
+                parts.append(" ")
+            # Recurse, so a panel marker inside the caption's own <p> is found too.
+            parts.append(_block_text(child) if tag in DROP or tag in CAPTION_OF
+                         else _strip_panel_labels(child))
+            if tag in BLOCK:
+                parts.append(" ")
+        if child.tail:
+            parts.append(child.tail)
+    return "".join(parts)
 
 
 def _captions_under(el: ET.Element) -> list[str]:
@@ -320,8 +370,11 @@ def parse_article(art: ET.Element) -> dict:
     sections: list[dict] = []
     if body is not None:
         loose: list[str] = []
+        first_loose_before_sec = False
         for child in body:
             tag = child.tag.split("}")[-1]
+            if not loose and not sections and tag != "sec":
+                first_loose_before_sec = True
             if tag == "sec":
                 _walk(child, [], sections, "other")
             elif tag in PROSE:
@@ -335,7 +388,19 @@ def parse_article(art: ET.Element) -> dict:
                     loose.append(cap)
         # Some articles (letters, short reports) have no <sec> at all, only paragraphs.
         if loose:
-            sections.insert(0, {"kind": "other", "path": "Full text", "title": "", "text": "\n\n".join(loose)})
+            # Before the sections if the article opens with bare paragraphs (a letter or
+            # short report), after them if they trail it (acknowledgements, a floated
+            # caption). Pushing them to the front always put an afterword first.
+            where = 0 if first_loose_before_sec else len(sections)
+            sections.insert(where, {"kind": "other", "path": "Full text", "title": "",
+                                    "text": "\n\n".join(loose)})
+
+    floats = art.find("floats-group")
+    if floats is not None:
+        caps = _captions_under(floats) + [c for c in (_caption(floats),) if c]
+        if caps:
+            sections.append({"kind": "other", "path": "Figures and tables", "title": "",
+                             "text": "\n\n".join(caps)})
 
     lic = art.find(".//permissions/license")
     href = lic.get(XLINK_HREF) if lic is not None else None
@@ -483,6 +548,10 @@ def fetch(conn, pmids: list[str], refresh: bool = False, progress=None) -> dict:
             if art["sections"]:
                 out["chars"] += store(conn, pmid, mapping[pmid], art, "ok")
                 out["stored"] += 1
+            elif pmid in held:
+                # The request succeeded but carried no body this time. That is not
+                # evidence the body is gone, and `store` would delete the one Cora has.
+                out["kept_on_failure"] += 1
             else:
                 store(conn, pmid, mapping[pmid], art, "no_body")
                 out["no_body"] += 1

@@ -633,3 +633,92 @@ def test_a_paper_that_left_the_corpus_is_not_called_a_changed_quote(conn_ft, cap
     conn_ft.commit()
     cli._warn_about_stale_quotes(conn_ft)
     assert "no longer match" not in capsys.readouterr().out
+
+
+# --- the third review's findings -----------------------------------------------------
+
+def test_an_exponent_is_not_a_citation_marker():
+    """The worst defect in this feature: measurements silently rewritten.
+
+    "Seeded at 2 x 10^6 cells per ml in 25 cm^2 flasks" stored as "2 x 10 cells per ml
+    in 25 cm flasks" - a methods sentence a million-fold wrong, gate-verified as
+    verbatim and offered to a person as the exact sample size to judge. A citation
+    marker is structurally a <sup> WRAPPING an <xref>; a bare numeric <sup> is an
+    exponent, a unit power or an isotope.
+    """
+    art = _article("""<sec sec-type="methods"><title>Methods</title>
+      <p>Seeded at 2 x 10<sup>6</sup> cells per ml in 25 cm<sup>2</sup> flasks.
+      Treated with 10<sup>-6</sup> M rapamycin and <sup>14</sup>C-glucose.
+      The method was used<sup><xref ref-type="bibr" rid="b58">58</xref></sup>.
+      Shown previously<sup>12,13</sup> in mice.</p></sec>""")
+    text = pmc.parse_article(art)["sections"][0]["text"]
+    assert "2 x 10^6 cells per ml in 25 cm^2 flasks" in text
+    assert "10^-6 M rapamycin" in text
+    assert "14C-glucose" in text          # an isotope prefix takes no caret
+    assert "was used." in text and "used58" not in text
+    assert "previously in mice" in text   # a comma-separated run is references
+
+
+def test_an_author_year_citation_keeps_its_words():
+    """Dropping every bibr xref turned "As Austad (2010) noted" into "As noted"."""
+    art = _article("""<sec><title>Discussion</title><p>As <xref ref-type="bibr"
+      rid="b1">Austad (2010)</xref> noted, lifespan varies.</p></sec>""")
+    assert "As Austad (2010) noted, lifespan varies." in pmc.parse_article(art)["sections"][0]["text"]
+
+
+def test_a_snippet_keeps_the_sentence_that_matched(conn_ft):
+    """The head trim ran even when the window started at the section's own beginning,
+    deleting the very sentence the search found."""
+    text = ("Fibroblasts were isolated from 12 naked mole-rats. "
+            + "Unrelated filler sentence here. " * 60)
+    snip = retrieve.snippet(text, "fibroblasts isolated naked mole-rats", 300)
+    assert snip.startswith("Fibroblasts were isolated")
+    assert snip in text
+
+    mid = "Lead sentence. " * 40 + "The RARE MATCH appears here. " + "Tail sentence. " * 40
+    s2 = retrieve.snippet(mid, "RARE MATCH", 300)
+    assert "RARE MATCH" in s2 and s2 in mid
+    assert not s2.startswith("sentence"), "a mid-section cut must still start cleanly"
+
+
+def test_an_article_returning_no_body_does_not_erase_the_one_held(conn_ft, monkeypatch):
+    """The third path into `store`, which deletes the sections before writing.
+
+    PMC serving front matter only for one request (an embargo flip, a partial deposit)
+    would otherwise destroy a stored body and mark the paper metadata-only - and an
+    already-tried paper is never revisited.
+    """
+    before = db.sections_by_pmid(conn_ft, ["1000001"])["1000001"]
+    monkeypatch.setattr(pmc, "pmcids_for", lambda pmids: {"1000001": "PMC1000001"})
+    monkeypatch.setattr(pmc, "efetch_pmc", lambda ids: "<x/>")
+    monkeypatch.setattr(pmc, "parse_pmc_xml", lambda xml: [
+        {"pmid": "1000001", "pmcid": "PMC1000001", "sections": [],
+         "licence_href": "", "licence_text": "", "open_licence": False}])
+
+    out = pmc.fetch(conn_ft, ["1000001"], refresh=True)
+    after = db.sections_by_pmid(conn_ft, ["1000001"]).get("1000001", [])
+    assert len(after) == len(before), "a body-less response destroyed the stored body"
+    assert out["kept_on_failure"] == 1 and out["no_body"] == 0
+
+
+def test_a_floated_figure_still_contributes_its_caption():
+    """Many publishers put figures in <floats-group>, a sibling of <body>."""
+    art = ET.fromstring("""<article><front><article-meta>
+        <article-id pub-id-type="pmid">1</article-id></article-meta></front>
+      <body><sec><title>Results</title><p>Lifespan rose.</p></sec></body>
+      <floats-group><fig id="f1"><label>Fig 1</label>
+        <caption><p>Survival curves by species.</p></caption></fig></floats-group></article>""")
+    text = " ".join(s["text"] for s in pmc.parse_article(art)["sections"])
+    assert "Survival curves by species." in text
+
+
+def test_a_caption_sentence_may_begin_with_the_word_a():
+    """The panel marker is <bold> in the markup; guessing from the letters ate real words."""
+    art = _article("""<sec><title>Results</title><p>Counted.
+      <fig><caption><p>a Student t-test was used throughout.</p></caption></fig></p></sec>""")
+    assert "a Student t-test was used throughout." in pmc.parse_article(art)["sections"][0]["text"]
+
+    panel = _article("""<sec><title>Results</title><p>Counted.
+      <fig><caption><p><bold>a</bold> Genomic organization here.</p></caption></fig></p></sec>""")
+    text = pmc.parse_article(panel)["sections"][0]["text"]
+    assert "Genomic organization here." in text and "a Genomic" not in text
