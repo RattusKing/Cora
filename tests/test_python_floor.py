@@ -25,8 +25,18 @@ def python_floor() -> tuple[int, int]:
 
 
 def nested_same_quote(source: str) -> list[tuple[int, str]]:
-    """F-strings whose own quote character appears inside their braces."""
-    tree = ast.parse(source)
+    """F-strings whose own quote character appears inside their braces.
+
+    On an interpreter older than 3.12 the source does not parse at all, and that refusal
+    is the finding - there is nothing left to walk. On 3.12+ it parses, so the quote
+    characters have to be compared by hand.
+    """
+    try:
+        tree = ast.parse(source)
+    except SyntaxError as e:
+        if "f-string" in (e.msg or ""):
+            return [(e.lineno or 0, (e.text or "").strip()[:70])]
+        raise
     bad = []
     for node in ast.walk(tree):
         if not isinstance(node, ast.JoinedStr):
@@ -67,7 +77,13 @@ def test_every_module_parses_on_the_oldest_supported_python(path):
 
 
 def test_the_guard_catches_the_bug_it_was_written_for():
-    """The regression that prompted this: it shipped and broke the 3.10 and 3.11 jobs."""
+    """The regression that prompted this: it shipped and broke the 3.10 and 3.11 jobs.
+
+    This must hold on every supported interpreter, which is the subtlety: on 3.11 the bad
+    sample cannot be parsed at all, so the guard has to report it from the SyntaxError
+    rather than from the tree.
+    """
     assert nested_same_quote('''x = f"card {card['id']}"''') == []
     bad = nested_same_quote('''x = f"card {card["id"]} here"''')
-    assert bad and bad[0][0] == 1
+    assert bad, "the guard missed a PEP 701 f-string"
+    assert bad[0][0] == 1
