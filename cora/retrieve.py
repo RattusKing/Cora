@@ -51,3 +51,102 @@ def build_index(conn, species_keys: list[str] | None = None, topic_keys: list[st
     from . import db
 
     return Index(db.get_docs(conn, species_keys, topic_keys))
+
+
+# --- passages: retrieval inside the papers ------------------------------------------
+#
+# An abstract index answers "which paper is about this?". That is the wrong question once
+# the full text is here: the sentence that decides whether to believe a paper is in its
+# methods, and the abstract never mentions it. A passage index answers "where in these
+# papers is this actually measured?" - which is what a card needs to quote.
+
+SNIPPET = 700
+
+
+class PassageIndex:
+    """BM25 over stored full-text sections, each section its own retrievable unit."""
+
+    def __init__(self, passages: list[dict]):
+        self.passages = passages
+        self._tokens = [tokenize(f"{p.get('path', '')} {p.get('text', '')}") for p in passages]
+        self._bm25 = BM25Okapi(self._tokens) if passages else None
+
+    def search(self, query: str, k: int = 8, kinds: list[str] | None = None,
+               pmids: list[str] | None = None, species_keys: list[str] | None = None) -> list[tuple[dict, float]]:
+        if not self.passages or self._bm25 is None:
+            return []
+        q = tokenize(query)
+        if not q:
+            return []
+        qset = set(q)
+        scores = self._bm25.get_scores(q)
+        want_kind = set(kinds) if kinds else None
+        want_pmid = set(str(p) for p in pmids) if pmids else None
+        want_sp = set(species_keys) if species_keys else None
+        hits = []
+        for p, s, toks in zip(self.passages, scores, self._tokens):
+            # Same rule as Index.search: on a small corpus BM25's IDF goes non-positive for
+            # common terms, so filter by overlap rather than by a positive score.
+            overlap = len(qset & set(toks))
+            if not overlap:
+                continue
+            if want_kind and p.get("kind") not in want_kind:
+                continue
+            if want_pmid and str(p.get("pmid")) not in want_pmid:
+                continue
+            if want_sp and not (want_sp & set(p.get("species") or [])):
+                continue
+            hits.append((p, float(s), overlap))
+        hits.sort(key=lambda x: (x[1], x[2]), reverse=True)
+        return [(p, s) for p, s, _ in hits[:k]]
+
+
+def snippet(text: str, query: str, width: int = SNIPPET) -> str:
+    """The part of a section worth showing: a window around its densest match.
+
+    Returned text is a verbatim slice, cut at sentence or paragraph boundaries where it
+    can be, so a quote copied out of it still passes the citation gate.
+    """
+    if len(text) <= width:
+        return text
+    q = set(tokenize(query))
+    if not q:
+        return text[:width].rsplit(" ", 1)[0]
+    best, best_score = 0, -1
+    step = max(1, width // 4)
+    for start in range(0, max(1, len(text) - width + step), step):
+        window = text[start : start + width]
+        score = len(q & set(tokenize(window)))
+        if score > best_score:
+            best, best_score = start, score
+    cut = text[max(0, best - 60) : best + width]
+    # Trim to a boundary so the snippet starts and ends on whole words.
+    head = re.search(r"(?:\n\n|(?<=[.!?]) )", cut[:200])
+    if head:
+        cut = cut[head.end():]
+    tail = max(cut.rfind(". "), cut.rfind("\n\n"))
+    if tail > width // 2:
+        cut = cut[: tail + 1]
+    return cut.strip()
+
+
+def build_passage_index(conn, topic_keys: list[str] | None = None,
+                        species_keys: list[str] | None = None) -> PassageIndex:
+    from . import db
+
+    where, args = [], []
+    if topic_keys:
+        where.append(f"s.pmid IN (SELECT pmid FROM doc_topic WHERE topic_key IN ({','.join('?' * len(topic_keys))}))")
+        args += list(topic_keys)
+    if species_keys:
+        where.append(f"s.pmid IN (SELECT pmid FROM doc_species WHERE species_key IN ({','.join('?' * len(species_keys))}))")
+        args += list(species_keys)
+    sql = ("SELECT s.pmid, s.ord, s.kind, s.path, s.text, d.title, d.pub_year, d.journal "
+           "FROM fulltext_section s JOIN docs d ON d.pmid = s.pmid")
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    rows = [dict(r) for r in conn.execute(sql, args).fetchall()]
+    species = db.species_by_pmid(conn, [r["pmid"] for r in rows]) if rows else {}
+    for r in rows:
+        r["species"] = species.get(r["pmid"], [])
+    return PassageIndex(rows)

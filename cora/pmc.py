@@ -1,0 +1,370 @@
+"""Full text from PubMed Central: fetch, parse into sections, store locally.
+
+An abstract states a conclusion. The methods and results are where you find out whether to
+believe it - the sample size, the controls, the effect in the group that was not reported in
+the summary. Cora's cards have always had to say "abstract-only" and push that check onto
+the reader. This module closes that gap for the papers PMC serves.
+
+Three things it is careful about.
+
+**Licence.** PMC serves two kinds of article. Some carry an explicit open licence
+(`permissions/license` with a Creative Commons href); most do not - they are deposited
+under publisher or funder agreements, readable but all-rights-reserved. Cora records which
+it is per paper, stores the text only on your machine (`data/` is not committed), and
+quotes short verified passages with their citation. It never redistributes an article.
+
+**What counts as prose.** `itertext()` over a JATS body jams section titles into the
+following sentence and pulls whole tables in as a wall of digits - text no one wrote and
+no one would quote. The parser walks block by block: paragraph text, figure and table
+*captions*, and nothing else. Tables, formulas, reference lists and supplementary blocks
+are dropped.
+
+**Where a sentence came from.** Each section is stored separately with its heading path and
+a canonical kind (introduction / methods / results / discussion), so a quote can be shown as
+coming from the Methods rather than floating free. "n = 6" in a methods section means
+something; the same words in a discussion of someone else's work do not.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import time
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+
+from . import config, db
+
+IDCONV = "https://www.ncbi.nlm.nih.gov/pmc/utils/idconv/v1.0/"
+XLINK_HREF = "{http://www.w3.org/1999/xlink}href"
+
+# Batch sizes. The id converter takes up to 200 ids; efetch on `pmc` returns whole articles,
+# so a smaller batch keeps each response to a few megabytes.
+IDCONV_BATCH = 200
+FETCH_BATCH = 12
+
+# Blocks that are not prose. Their text is either not a sentence (a table body, a formula)
+# or not this paper's words (a reference list).
+DROP = {
+    "table", "table-wrap-foot", "ref-list", "ref", "disp-formula", "inline-formula",
+    "supplementary-material", "fn-group", "author-notes", "funding-group", "graphic",
+    "media", "object-id", "label", "array", "alternatives", "tex-math", "mml:math",
+}
+# Blocks whose text is a sentence worth keeping, but which are not <p>.
+CAPTION_OF = {"fig", "table-wrap", "boxed-text", "supplementary-material"}
+
+_WS = re.compile(r"[ \t\r\f\v]+")
+_NL = re.compile(r"\n{3,}")
+
+# Canonical section kinds. JATS `sec-type` is free text in practice ("materials|methods",
+# "methods", "MM", missing entirely), so the title is checked too.
+_KIND_PATTERNS = (
+    # Checked first: "supplementary-material" and "materials availability" both contain
+    # "material" and are not the methods.
+    ("other", r"supplement|availability|acknowledg|abbreviat|competing|author contribution|"
+              r"ethics|consent|funding|conflict"),
+    ("methods", r"method|material|procedure|experimental|protocol|statistical analys"),
+    ("results", r"^result|finding"),
+    ("discussion", r"discussion|conclusion|interpretation|perspective|future direction"),
+    ("introduction", r"introduction|background"),
+)
+KINDS = ("introduction", "methods", "results", "discussion", "other")
+_NOT_INHERITED = re.compile(_KIND_PATTERNS[0][1])
+
+
+def _pmcid(raw: str) -> str:
+    """Canonical `PMC1234567`. The id converter prefixes it, article-id does not, and
+    `"PMC" + s.lstrip("PMC")` mangles any id whose digits start with one of those letters."""
+    digits = re.sub(r"^PMC", "", (raw or "").strip(), flags=re.I)
+    return f"PMC{digits}" if digits else ""
+
+
+class PMCError(RuntimeError):
+    """A PMC request failed in a way worth reporting rather than retrying."""
+
+
+def _get(url: str, retries: int = 4, timeout: int = 120) -> bytes:
+    last: Exception | None = None
+    for attempt in range(retries):
+        try:
+            with urllib.request.urlopen(url, timeout=timeout) as r:  # noqa: S310 - fixed NCBI host
+                return r.read()
+        except Exception as e:  # network hiccups, 429s, 5xx
+            last = e
+            time.sleep(1.5 * (attempt + 1))
+    raise PMCError(f"PMC request failed after {retries} attempts: {last}")
+
+
+def _params(extra: dict) -> str:
+    p = {"tool": config.NCBI_TOOL}
+    if config.NCBI_API_KEY:
+        p["api_key"] = config.NCBI_API_KEY
+    if config.NCBI_EMAIL:
+        p["email"] = config.NCBI_EMAIL
+    p.update(extra)
+    return urllib.parse.urlencode(p)
+
+
+# --- PMID -> PMCID ------------------------------------------------------------------
+
+def pmcids_for(pmids: list[str]) -> dict[str, str]:
+    """Map PMIDs to PMCIDs. A PMID missing from the result is simply not in PMC."""
+    out: dict[str, str] = {}
+    for i in range(0, len(pmids), IDCONV_BATCH):
+        chunk = [str(p) for p in pmids[i : i + IDCONV_BATCH]]
+        raw = _get(IDCONV + "?" + _params({"ids": ",".join(chunk), "format": "json"}))
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError as e:
+            raise PMCError(f"id converter returned non-JSON: {e}") from None
+        for rec in data.get("records", []):
+            pmcid = rec.get("pmcid")
+            if pmcid and not rec.get("errmsg"):
+                out[str(rec.get("pmid"))] = pmcid
+        time.sleep(config.EUTILS_SLEEP)
+    return out
+
+
+# --- fetching and parsing -----------------------------------------------------------
+
+def efetch_pmc(pmcids: list[str]) -> str:
+    url = f"{config.EUTILS_BASE}/efetch.fcgi?" + _params(
+        {"db": "pmc", "id": ",".join(pmcids), "retmode": "xml"}
+    )
+    raw = _get(url)
+    time.sleep(config.EUTILS_SLEEP)
+    return raw.decode("utf-8", errors="replace")
+
+
+def _clean(text: str) -> str:
+    """Collapse runs of spaces, keep paragraph breaks."""
+    return _NL.sub("\n\n", _WS.sub(" ", text or "").replace(" \n", "\n").replace("\n ", "\n")).strip()
+
+
+def _block_text(el: ET.Element) -> str:
+    """The prose of one block, with dropped children left out entirely.
+
+    `"".join(el.itertext())` would include every table cell and formula under this element.
+    This walks instead, so what comes back is what a person would read aloud.
+    """
+    parts: list[str] = []
+    if el.text:
+        parts.append(el.text)
+    for child in el:
+        tag = child.tag.split("}")[-1]
+        if tag not in DROP:
+            parts.append(_block_text(child))
+        if child.tail:
+            parts.append(child.tail)
+    return "".join(parts)
+
+
+def _caption(el: ET.Element) -> str:
+    """A figure's or table's caption - a real sentence about the data, unlike the table."""
+    cap = el.find("caption")
+    return _clean(_block_text(cap)) if cap is not None else ""
+
+
+def section_kind(sec_type: str, title: str) -> str:
+    """Canonical kind for a section, from its `sec-type` and its heading."""
+    probe = f"{(sec_type or '').replace('|', ' ')} {title or ''}".strip().lower()
+    for kind, pattern in _KIND_PATTERNS:
+        if re.search(pattern, probe):
+            return kind
+    return "other"
+
+
+def _walk(sec: ET.Element, trail: list[str], out: list[dict], inherited: str) -> None:
+    """Depth-first over a section and its subsections, one record per section."""
+    title_el = sec.find("title")
+    title = _clean(_block_text(title_el)) if title_el is not None else ""
+    path = trail + ([title] if title else [])
+    kind = section_kind(sec.get("sec-type", ""), title)
+    # A subsection called "Animals" under Methods is still methods. Only a subsection that
+    # names its own kind overrides what it sits inside. A subsection the patterns pushed to
+    # `other` on purpose (an acknowledgement, a data-availability note) keeps that.
+    if kind == "other" and inherited != "other" and not _NOT_INHERITED.search(
+        f"{sec.get('sec-type', '')} {title}".lower()
+    ):
+        kind = inherited
+
+    blocks: list[str] = []
+    for child in sec:
+        tag = child.tag.split("}")[-1]
+        if tag == "sec":
+            continue  # handled below, as its own record
+        if tag == "p":
+            t = _clean(_block_text(child))
+            if t:
+                blocks.append(t)
+        elif tag in CAPTION_OF:
+            cap = _caption(child)
+            if cap:
+                blocks.append(cap)
+
+    if blocks:
+        out.append({
+            "kind": kind,
+            "path": " > ".join(path) if path else (title or kind.title()),
+            "title": title,
+            "text": "\n\n".join(blocks),
+        })
+    for child in sec.findall("sec"):
+        _walk(child, path, out, kind)
+
+
+def parse_article(art: ET.Element) -> dict:
+    """One `<article>` element -> {pmid, pmcid, licence, sections}. Sections may be empty."""
+    ids = {}
+    for aid in art.findall(".//front//article-id"):
+        ids[aid.get("pub-id-type", "")] = (aid.text or "").strip()
+    body = art.find("body")
+    sections: list[dict] = []
+    if body is not None:
+        loose: list[str] = []
+        for child in body:
+            tag = child.tag.split("}")[-1]
+            if tag == "sec":
+                _walk(child, [], sections, "other")
+            elif tag == "p":
+                t = _clean(_block_text(child))
+                if t:
+                    loose.append(t)
+            elif tag in CAPTION_OF:
+                cap = _caption(child)
+                if cap:
+                    loose.append(cap)
+        # Some articles (letters, short reports) have no <sec> at all, only paragraphs.
+        if loose:
+            sections.insert(0, {"kind": "other", "path": "Full text", "title": "", "text": "\n\n".join(loose)})
+
+    lic = art.find(".//permissions/license")
+    href = lic.get(XLINK_HREF) if lic is not None else None
+    if href is None and lic is not None:
+        link = lic.find(".//ext-link")
+        href = link.get(XLINK_HREF) if link is not None else None
+    statement = ""
+    if lic is not None:
+        statement = _clean(_block_text(lic))
+    if not statement:
+        cs = art.find(".//permissions/copyright-statement")
+        statement = _clean(_block_text(cs)) if cs is not None else ""
+    return {
+        "pmid": ids.get("pmid", ""),
+        "pmcid": ids.get("pmc", "") or ids.get("pmcid", ""),
+        "licence_href": href or "",
+        "licence_text": statement[:400],
+        "open_licence": bool(href and "creativecommons.org" in href),
+        "sections": sections,
+    }
+
+
+def parse_pmc_xml(xml_text: str) -> list[dict]:
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError as e:
+        raise PMCError(f"PMC returned XML that will not parse: {e}") from None
+    return [parse_article(a) for a in root.iter("article")]
+
+
+def licence_label(open_licence: bool, href: str, text: str) -> str:
+    """One line a person can read, shown wherever full text is quoted."""
+    if open_licence:
+        name = re.sub(r"^.*creativecommons\.org/licenses/", "CC ", href.rstrip("/")).upper()
+        return f"open licence ({name.replace('/', ' ')})"
+    if text:
+        return "no open licence declared - readable in PMC, quote with citation, do not redistribute"
+    return "no licence stated - quote with citation, do not redistribute"
+
+
+# --- storing ------------------------------------------------------------------------
+
+def store(conn, pmid: str, pmcid: str, parsed: dict | None, status: str) -> int:
+    """Record one paper's outcome. Returns the number of characters stored.
+
+    Every attempt is recorded, including the misses, so a re-run costs nothing for papers
+    already tried and `--refresh` is an explicit choice rather than the default.
+    """
+    sections = (parsed or {}).get("sections", [])
+    n_chars = sum(len(s["text"]) for s in sections)
+    conn.execute("DELETE FROM fulltext_section WHERE pmid = ?", (pmid,))
+    for i, s in enumerate(sections):
+        conn.execute(
+            "INSERT INTO fulltext_section (pmid, ord, kind, path, text) VALUES (?,?,?,?,?)",
+            (pmid, i, s["kind"], s["path"], s["text"]),
+        )
+    conn.execute(
+        """INSERT INTO fulltext (pmid, pmcid, status, retrieved_at, licence_href, licence_text,
+                                 open_licence, n_chars, n_sections)
+           VALUES (?,?,?,?,?,?,?,?,?)
+           ON CONFLICT(pmid) DO UPDATE SET
+             pmcid=excluded.pmcid, status=excluded.status, retrieved_at=excluded.retrieved_at,
+             licence_href=excluded.licence_href, licence_text=excluded.licence_text,
+             open_licence=excluded.open_licence, n_chars=excluded.n_chars,
+             n_sections=excluded.n_sections""",
+        (pmid, pmcid, status, db.now_iso(), (parsed or {}).get("licence_href", ""),
+         (parsed or {}).get("licence_text", ""), int(bool((parsed or {}).get("open_licence"))),
+         n_chars, len(sections)),
+    )
+    return n_chars
+
+
+def fetch(conn, pmids: list[str], refresh: bool = False, progress=None) -> dict:
+    """Fetch full text for `pmids`, skipping those already tried unless `refresh`.
+
+    Resumable by construction: each batch is committed before the next request, so an
+    interrupted run loses at most one batch and picks up where it stopped.
+    """
+    pmids = [str(p) for p in pmids]
+    if not refresh:
+        done = {r["pmid"] for r in conn.execute("SELECT pmid FROM fulltext").fetchall()}
+        pmids = [p for p in pmids if p not in done]
+    out = {"asked": len(pmids), "in_pmc": 0, "stored": 0, "no_body": 0, "not_in_pmc": 0, "chars": 0}
+    if not pmids:
+        return out
+
+    mapping = pmcids_for(pmids)
+    out["in_pmc"] = len(mapping)
+    for pmid in pmids:
+        if pmid not in mapping:
+            store(conn, pmid, "", None, "not_in_pmc")
+            out["not_in_pmc"] += 1
+    conn.commit()
+
+    pairs = list(mapping.items())
+    by_pmcid = {v: k for k, v in mapping.items()}
+    for i in range(0, len(pairs), FETCH_BATCH):
+        chunk = [p for _, p in pairs[i : i + FETCH_BATCH]]
+        try:
+            articles = parse_pmc_xml(efetch_pmc(chunk))
+        except PMCError:
+            if len(chunk) == 1:
+                raise
+            articles = []
+            for one in chunk:  # one bad article must not lose the whole batch
+                try:
+                    articles += parse_pmc_xml(efetch_pmc([one]))
+                except PMCError:
+                    continue
+        seen = set()
+        for art in articles:
+            pmid = art["pmid"] or by_pmcid.get(_pmcid(art["pmcid"]), "")
+            if not pmid or pmid not in mapping:
+                continue
+            seen.add(pmid)
+            if art["sections"]:
+                out["chars"] += store(conn, pmid, mapping[pmid], art, "ok")
+                out["stored"] += 1
+            else:
+                store(conn, pmid, mapping[pmid], art, "no_body")
+                out["no_body"] += 1
+        for pmcid in chunk:  # asked for, nothing came back
+            pmid = by_pmcid[pmcid]
+            if pmid not in seen:
+                store(conn, pmid, pmcid, None, "no_body")
+                out["no_body"] += 1
+        conn.commit()
+        if progress:
+            progress(min(i + FETCH_BATCH, len(pairs)), len(pairs), out)
+    return out

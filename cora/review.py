@@ -150,6 +150,34 @@ def _mid_expansion(index_map: list[int], first: int, last: int) -> bool:
     return last + 1 < len(index_map) and index_map[last + 1] == index_map[last]
 
 
+CONTEXT_CHARS = 1200
+
+
+def _window(text: str, start: int, end: int, margin: int = CONTEXT_CHARS) -> tuple[int, int]:
+    """Paragraph-aligned bounds around [start, end), so the context reads as written.
+
+    Cutting mid-sentence would make the reader reconstruct what was clipped; cutting at a
+    paragraph break, or failing that at a sentence end, gives them whole sentences either
+    side of the quote - which is the entire point of showing context at all.
+    """
+    lo, hi = max(0, start - margin), min(len(text), end + margin)
+    if lo:
+        brk = text.rfind("\n\n", lo, start)
+        if brk == -1:
+            brk = text.rfind(". ", lo, start)
+            lo = brk + 2 if brk != -1 else lo
+        else:
+            lo = brk + 2
+    if hi < len(text):
+        brk = text.find("\n\n", end, hi)
+        if brk == -1:
+            brk = text.find(". ", end, hi)
+            hi = brk + 1 if brk != -1 else hi
+        else:
+            hi = brk
+    return lo, max(hi, end)
+
+
 def quote_in_context(quote: str, doc: dict) -> dict:
     """Where a quote sits in its paper, ready to render.
 
@@ -208,6 +236,31 @@ def quote_in_context(quote: str, doc: dict) -> dict:
             "note": "This quote is the paper's title, not a sentence from the abstract. "
                     "A title states a conclusion without its qualifications - the abstract "
                     "is below.",
+        }
+    for sec in doc.get("sections") or []:
+        span = locate(quote, sec.get("text", ""))
+        if not span:
+            continue
+        start, end = span
+        text = sec["text"]
+        # A section runs to tens of thousands of characters. Show the paragraphs around
+        # the quote rather than the whole of it, with the rest one click away: the point
+        # is the sentences either side, and a wall of text hides them as surely as an
+        # abstract-only card did.
+        lo, hi = _window(text, start, end)
+        return {
+            "found_in": "fulltext",
+            "section_kind": sec.get("kind", "other"),
+            "section_path": sec.get("path", ""),
+            "before": text[lo:start],
+            "quote": text[start:end],
+            "after": text[end:hi],
+            "highlighted": True,
+            "truncated": lo > 0 or hi < len(text),
+            "section_chars": len(text),
+            # The abstract travels with it: what the paper concluded is the thing a body
+            # sentence is being read against.
+            "abstract": abstract,
         }
     # The gate verified this quote, so failing to place it means the normalisation could
     # not be mapped back safely. Show the whole abstract and say so, never a guessed span.

@@ -172,6 +172,26 @@ CREATE TABLE IF NOT EXISTS species_traits (
 );
 CREATE INDEX IF NOT EXISTS species_traits_binomial ON species_traits(binomial);
 CREATE INDEX IF NOT EXISTS species_traits_genus ON species_traits(genus);
+CREATE TABLE IF NOT EXISTS fulltext (
+    pmid         TEXT PRIMARY KEY,
+    pmcid        TEXT NOT NULL,
+    status       TEXT NOT NULL,          -- ok | no_body | not_in_pmc
+    retrieved_at TEXT NOT NULL,
+    licence_href TEXT,
+    licence_text TEXT,
+    open_licence INTEGER NOT NULL DEFAULT 0,
+    n_chars      INTEGER NOT NULL DEFAULT 0,
+    n_sections   INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS fulltext_section (
+    pmid TEXT NOT NULL,
+    ord  INTEGER NOT NULL,
+    kind TEXT NOT NULL,                  -- introduction | methods | results | discussion | other
+    path TEXT NOT NULL,                  -- "Results > Toxicity assay"
+    text TEXT NOT NULL,
+    PRIMARY KEY (pmid, ord)
+);
+CREATE INDEX IF NOT EXISTS fulltext_section_kind ON fulltext_section(kind);
 CREATE TABLE IF NOT EXISTS card_updates (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     card_id    TEXT NOT NULL,
@@ -347,12 +367,98 @@ def get_docs(
     return [_row_to_doc(r) for r in conn.execute(q, args).fetchall()]
 
 
-def docs_by_pmid(conn: sqlite3.Connection, pmids: list[str]) -> dict[str, dict]:
+def docs_by_pmid(conn: sqlite3.Connection, pmids: list[str], fulltext: bool = True) -> dict[str, dict]:
+    """The documents behind a set of PMIDs, with their stored full-text sections.
+
+    Full text is attached by default because the citation gate reads this dict: leaving it
+    off would silently narrow what a quote can be checked against, and a quote the gate
+    cannot see is a quote the gate deletes. Pass `fulltext=False` only where the body text
+    genuinely is not wanted (a listing, say) and the gate is not involved.
+    """
     if not pmids:
         return {}
     marks = ",".join("?" * len(pmids))
     rows = conn.execute(f"{_DOC_SELECT} WHERE d.pmid IN ({marks})", list(pmids)).fetchall()
-    return {r["pmid"]: _row_to_doc(r) for r in rows}
+    docs = {r["pmid"]: _row_to_doc(r) for r in rows}
+    if fulltext and docs:
+        for pmid, secs in sections_by_pmid(conn, list(docs)).items():
+            docs[pmid]["sections"] = secs
+        for r in conn.execute(
+            f"SELECT * FROM fulltext WHERE pmid IN ({','.join('?' * len(docs))})", list(docs)
+        ).fetchall():
+            if r["pmid"] in docs:
+                docs[r["pmid"]]["fulltext"] = dict(r)
+    return docs
+
+
+def species_by_pmid(conn: sqlite3.Connection, pmids: list[str]) -> dict[str, list[str]]:
+    if not pmids:
+        return {}
+    uniq = sorted(set(pmids))
+    marks = ",".join("?" * len(uniq))
+    out: dict[str, list[str]] = {}
+    for r in conn.execute(
+        f"SELECT pmid, species_key FROM doc_species WHERE pmid IN ({marks}) ORDER BY pmid, species_key", uniq
+    ).fetchall():
+        out.setdefault(r["pmid"], []).append(r["species_key"])
+    return out
+
+
+def sections_by_pmid(conn: sqlite3.Connection, pmids: list[str]) -> dict[str, list[dict]]:
+    if not pmids:
+        return {}
+    marks = ",".join("?" * len(pmids))
+    out: dict[str, list[dict]] = {}
+    for r in conn.execute(
+        f"SELECT pmid, ord, kind, path, text FROM fulltext_section WHERE pmid IN ({marks}) ORDER BY pmid, ord",
+        list(pmids),
+    ).fetchall():
+        out.setdefault(r["pmid"], []).append(dict(r))
+    return out
+
+
+def fulltext_rows(conn: sqlite3.Connection, pmids: list[str] | None = None) -> dict[str, dict]:
+    if pmids is not None:
+        if not pmids:
+            return {}
+        marks = ",".join("?" * len(pmids))
+        rows = conn.execute(f"SELECT * FROM fulltext WHERE pmid IN ({marks})", list(pmids)).fetchall()
+    else:
+        rows = conn.execute("SELECT * FROM fulltext").fetchall()
+    return {r["pmid"]: dict(r) for r in rows}
+
+
+def fulltext_stats(conn: sqlite3.Connection, topic_keys: list[str] | None = None) -> dict:
+    """How much of the corpus Cora actually holds the body of."""
+    where, args = "", []
+    if topic_keys:
+        marks = ",".join("?" * len(topic_keys))
+        where = f" AND pmid IN (SELECT pmid FROM doc_topic WHERE topic_key IN ({marks}))"
+        args = list(topic_keys)
+    docs = conn.execute(f"SELECT COUNT(*) AS n FROM docs WHERE 1{where}", args).fetchone()["n"]
+    by_status = {
+        r["status"]: r["n"]
+        for r in conn.execute(
+            f"SELECT status, COUNT(*) AS n FROM fulltext WHERE 1{where} GROUP BY status", args
+        ).fetchall()
+    }
+    agg = conn.execute(
+        "SELECT COALESCE(SUM(n_chars),0) AS chars, COALESCE(SUM(n_sections),0) AS secs, "
+        f"COALESCE(SUM(open_licence),0) AS open FROM fulltext WHERE status='ok'{where}",
+        args,
+    ).fetchone()
+    ok = by_status.get("ok", 0)
+    return {
+        "docs": docs,
+        "tried": sum(by_status.values()),
+        "with_fulltext": ok,
+        "no_body": by_status.get("no_body", 0),
+        "not_in_pmc": by_status.get("not_in_pmc", 0),
+        "open_licence": agg["open"],
+        "chars": agg["chars"],
+        "sections": agg["secs"],
+        "coverage": (ok / docs) if docs else 0.0,
+    }
 
 
 def count_docs(conn: sqlite3.Connection, topic_keys: list[str] | None = None) -> int:

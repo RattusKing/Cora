@@ -94,6 +94,33 @@ def build_server(db_path: str | None = None, name: str = "cora"):
         return run(connect.search, query=query, topic_keys=topics, species_keys=species, k=k)
 
     @server.tool(
+        description="Read one paper's stored full text, by section. An abstract states a "
+                    "conclusion; the methods and results are where the sample size, the "
+                    "controls and the unreported group are. Use `kind` for one part "
+                    "(introduction, methods, results, discussion) and `query` to order "
+                    "sections by relevance and trim them when the paper is long. Quotes "
+                    "copied from here pass the citation gate and are recorded with the "
+                    "section they came from. About half the corpus has full text; for the "
+                    "rest the result says so and gives you the abstract."
+    )
+    def read_paper(pmid: str, kind: str | None = None, query: str | None = None,
+                   max_chars: int = 24000) -> dict:
+        return run(connect.read_paper, pmid=pmid, kind=kind, query=query, max_chars=max_chars)
+
+    @server.tool(
+        description="Search INSIDE the papers, not just their abstracts: returns the "
+                    "matching passage with the section it came from. This answers 'where "
+                    "was this actually measured?', which an abstract index cannot. Narrow "
+                    "to one `kind` of section (methods, results, ...) to find how something "
+                    "was done rather than what was concluded."
+    )
+    def search_passages(query: str, topics: list[str] | None = None,
+                        species: list[str] | None = None, kind: str | None = None,
+                        k: int = 8) -> dict:
+        return run(connect.search_passages, query=query, topic_keys=topics,
+                   species_keys=species, kind=kind, k=k)
+
+    @server.tool(
         description="Submit ONE hypothesis card you drafted from the abstracts. Every quote "
                     "is checked against the stored abstract: anything that is not an exact "
                     "substring is deleted and counted. Returns the stored card, what was "
