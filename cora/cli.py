@@ -147,6 +147,12 @@ def cmd_fulltext(args):
               f"{out['stored']} · in PMC without a body {out['no_body']} · "
               f"not in PMC {out['not_in_pmc']}")
         print(f"{out['chars']:,} characters of body text stored")
+        if out.get("failed"):
+            print(f"{out['failed']} request(s) failed and were left untried, not recorded "
+                  "as empty - re-run `cora fulltext` to pick them up")
+        if out.get("kept_on_failure"):
+            print(f"{out['kept_on_failure']} paper(s) kept the text already stored, because "
+                  "PubMed Central did not return them this time")
     if args.refresh:
         _warn_about_stale_quotes(conn)
     _print_fulltext_status(conn, tks)

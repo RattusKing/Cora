@@ -122,9 +122,9 @@ cora fulltext             # the methods and results too, for the ~half of papers
 cora connect              # speaks MCP over stdio - your assistant starts this for you
 ```
 
-Fifteen tools: `search_corpus`, `submit_card`, `list_cards`, `show_card`, `human_check`,
-`record_feedback`, `export_card`, `list_topics`, `set_topics`, `convergence`, `run_recheck`,
-`corpus_status`, `metrics_summary`.
+Fifteen tools: `search_corpus`, `read_paper`, `search_passages`, `submit_card`,
+`list_cards`, `show_card`, `human_check`, `record_feedback`, `export_card`, `list_topics`,
+`set_topics`, `convergence`, `run_recheck`, `corpus_status`, `metrics_summary`.
 
 **What your assistant cannot do**, however it is asked:
 

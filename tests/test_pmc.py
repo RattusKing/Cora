@@ -9,6 +9,7 @@ is precisely the failure the gate exists to prevent. So most of these tests feed
 parser hostile XML and check what comes out.
 """
 
+import pathlib
 import xml.etree.ElementTree as ET
 
 import pytest
@@ -447,3 +448,84 @@ def test_the_section_line_respects_the_terminal_width(conn_ft):
                                   width=width, colour=False)
         over = [ln for ln in text.split("\n") if len(ln) > width]
         assert not over, f"at {width}: {over[:1]}"
+
+
+# --- a failed request is not evidence ------------------------------------------------
+
+def test_a_failed_fetch_is_left_untried_not_recorded_as_empty(conn, monkeypatch):
+    """The dangerous conflation: "the request failed" stored as "PMC has no body".
+
+    Because `fetch` skips any PMID already in `fulltext`, that record is never revisited.
+    The CLI would report the paper as metadata-only and `read_paper` would tell the model
+    "the publisher deposited no body text" - a false statement about a paper whose body
+    PMC does serve, recoverable only by re-fetching all 669.
+    """
+    monkeypatch.setattr(pmc, "pmcids_for", lambda pmids: {p: f"PMC{p}" for p in pmids})
+
+    def boom(pmcids):
+        raise pmc.PMCError("503 from eutils")
+
+    monkeypatch.setattr(pmc, "efetch_pmc", boom)
+    out = pmc.fetch(conn, ["1000001", "1000002"])
+    assert out["failed"] == 2
+    assert out["no_body"] == 0
+    assert conn.execute("SELECT COUNT(*) FROM fulltext").fetchone()[0] == 0, \
+        "a failed request must leave the paper untried, so the next run retries it"
+
+
+def test_a_refresh_does_not_destroy_a_body_when_the_converter_misses_it(conn_ft, monkeypatch):
+    """`store` deletes the old sections first, so a transient miss is data loss.
+
+    The paper keeps the text Cora already has; the id converter failing to return an id
+    is not evidence that PubMed Central lacks the paper.
+    """
+    before = db.sections_by_pmid(conn_ft, ["1000001"])["1000001"]
+    assert before
+
+    monkeypatch.setattr(pmc, "pmcids_for", lambda pmids: {})   # converter returns nothing
+    out = pmc.fetch(conn_ft, ["1000001"], refresh=True)
+
+    after = db.sections_by_pmid(conn_ft, ["1000001"]).get("1000001", [])
+    assert len(after) == len(before), "the stored body was destroyed by a failed refresh"
+    assert out["kept_on_failure"] == 1
+    assert out["not_in_pmc"] == 0
+    assert db.fulltext_rows(conn_ft, ["1000001"])["1000001"]["status"] == "ok"
+
+
+def test_search_says_which_results_have_a_body(conn_ft):
+    """The connector told callers to use `read_paper` where `has_fulltext` is true, and
+    then reported false for every paper, because the BM25 index carries no sections."""
+    from cora import connect
+
+    got = {r["pmid"]: r["has_fulltext"]
+           for r in connect.search(conn_ft, "hyaluronan longevity cancer", k=6)["results"]}
+    assert got.get("1000001") is True      # four sections stored
+    assert got.get("3000001") is False     # seeded as not_in_pmc
+
+
+def test_the_readme_lists_exactly_the_tools_that_exist():
+    """The count and the list drifted apart once already: "Fifteen tools" above thirteen."""
+    import re
+
+    from cora import connect
+
+    text = (pathlib.Path(__file__).resolve().parent.parent / "README.md").read_text()
+    i = text.find("Fifteen tools")
+    assert i > 0, "the README no longer says how many tools there are"
+    listed = set(re.findall(r"`([a-z_]+)`", text[i : i + 400]))
+    exposed = (set(connect.HANDLERS) - {"search"}) | {"search_corpus"}
+    assert listed == exposed, f"missing {exposed - listed}, stale {listed - exposed}"
+
+
+def test_a_deleted_full_text_quote_is_explained_in_words(conn_ft):
+    """Every gate reason must reach the caller as a sentence, not a slug."""
+    from cora import connect
+
+    out = connect.submit_card(
+        conn_ft, query="housing", pattern="Housing density is reported in these papers",
+        evidence=[{"pmid": "1000001",
+                   "quote": "Cells were group housed (n = 4000 per cage) in titanium."}],
+        objection="One paper.", desk_check="Open the methods.")
+    said = " ".join(d["why"] for d in out["deleted_by_the_gate"])
+    assert "quote_not_in_paper" not in said, "the caller got the raw slug"
+    assert "appears nowhere in the paper" in said

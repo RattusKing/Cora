@@ -161,6 +161,9 @@ def search(conn, query: str, topic_keys: list[str] | None = None,
         raise ConnectorError(f"unknown species: {', '.join(unknown)}")
     index = build_index(conn, panel, tks)
     hits = index.search(query, k=max(1, min(k, 25)), species_keys=panel)
+    # The index does not carry sections, so ask the database directly rather than read a
+    # key that is never set on these dicts - which answered "no body" for every paper.
+    with_body = db.have_fulltext(conn, [d["pmid"] for d, _ in hits])
     return {
         "query": query,
         "topics": tks,
@@ -177,7 +180,7 @@ def search(conn, query: str, topic_keys: list[str] | None = None,
                 "flags": d.get("flags") or [],
                 "url": PUBMED.format(d["pmid"]),
                 "abstract": d.get("abstract", ""),
-                "has_fulltext": bool(d.get("sections")),
+                "has_fulltext": d["pmid"] in with_body,
             }
             for d, _ in hits
         ],
@@ -548,6 +551,9 @@ def strong_words_in(pattern: str) -> list[str]:
 _GATE_REASONS = {
     "pmid_not_in_corpus": "that PMID is not in Cora's corpus, so the quote could not be checked at all",
     "quote_not_in_abstract": "that exact text does not appear in the stored abstract - it was paraphrased, stitched together, or altered",
+    "quote_not_in_paper": "that exact text appears nowhere in the paper - not in the "
+                          "abstract and not in the full text Cora holds of it - so it was "
+                          "paraphrased, stitched together, or altered",
     "quote_too_short": f"shorter than {config.MIN_QUOTE_CHARS} characters, which matches too easily to prove anything",
 }
 

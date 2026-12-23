@@ -244,9 +244,9 @@ def quote_in_context(quote: str, doc: dict) -> dict:
         start, end = span
         text = sec["text"]
         # A section runs to tens of thousands of characters. Show the paragraphs around
-        # the quote rather than the whole of it, with the rest one click away: the point
-        # is the sentences either side, and a wall of text hides them as surely as an
-        # abstract-only card did.
+        # the quote rather than the whole of it: the point is the sentences either side,
+        # and a wall of text hides them as surely as an abstract-only card did. The card
+        # says how much was left out, and `/api/paper/{pmid}` serves the whole section.
         lo, hi = _window(text, start, end)
         return {
             "found_in": "fulltext",
@@ -484,11 +484,15 @@ def queue(conn, topic_keys: list[str] | None = None, limit: int = 50) -> dict:
     }
 
 
+def _headline(card: dict) -> str:
+    return f"card {card['id']} · {card['status']} · {card['evidence_band']}"
+
+
 def render_card(card: dict, width: int = 96, colour: bool = False) -> str:
     """The same review, for a terminal. Same facts, same order, no model."""
     bold, dim, mark, off = ("\033[1m", "\033[2m", "\033[7m", "\033[0m") if colour else ("", "", "", "")
     lines = [f"{bold}{_wrap(card['pattern'], width, '')}{off}",
-             f"{dim}{_wrap(f'card {card['id']} · {card['status']} · {card['evidence_band']}', width, '')}{off}", ""]
+             f"{dim}{_wrap(_headline(card), width, '')}{off}", ""]
     sl = card["strong_language"]
     # The strength note describes a word search over the quotes. With no quotes it would
     # end "read the quotes and decide" under a card that has none.

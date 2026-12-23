@@ -417,6 +417,22 @@ def sections_by_pmid(conn: sqlite3.Connection, pmids: list[str]) -> dict[str, li
     return out
 
 
+def have_fulltext(conn: sqlite3.Connection, pmids: list[str]) -> set[str]:
+    """Which of these PMIDs have a stored body.
+
+    `get_docs` (and so the BM25 index) does not carry sections, only `docs_by_pmid` does.
+    A caller holding index hits therefore cannot tell whether a body exists without this,
+    and reading `doc.get("sections")` off such a hit silently answers "no" for every paper.
+    """
+    if not pmids:
+        return set()
+    marks = ",".join("?" * len(pmids))
+    rows = conn.execute(
+        f"SELECT DISTINCT pmid FROM fulltext_section WHERE pmid IN ({marks})", list(pmids)
+    ).fetchall()
+    return {r["pmid"] for r in rows}
+
+
 def fulltext_rows(conn: sqlite3.Connection, pmids: list[str] | None = None) -> dict[str, dict]:
     if pmids is not None:
         if not pmids:

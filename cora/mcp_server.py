@@ -121,11 +121,12 @@ def build_server(db_path: str | None = None, name: str = "cora"):
                    species_keys=species, kind=kind, k=k)
 
     @server.tool(
-        description="Submit ONE hypothesis card you drafted from the abstracts. Every quote "
-                    "is checked against the stored abstract: anything that is not an exact "
-                    "substring is deleted and counted. Returns the stored card, what was "
-                    "deleted and why, and what to do next. Cora computes the status and "
-                    "evidence band - you cannot set them."
+        description="Submit ONE hypothesis card you drafted from what you read. Every quote "
+                    "is checked against the stored text - the abstract, and the full text "
+                    "where Cora holds it: anything that is not an exact substring is deleted "
+                    "and counted, and what survives is stamped with the section it came "
+                    "from. Returns the stored card, what was deleted and why, and what to do "
+                    "next. Cora computes the status and evidence band - you cannot set them."
     )
     def submit_card(
         query: str,

@@ -104,7 +104,10 @@ def create_app(db_path: str | None = None, recheck_runner=None) -> FastAPI:
         try:
             out = connect.read_paper(c, pmid, kind=kind)
         except connect.ConnectorError as e:
-            raise HTTPException(status_code=404, detail=str(e))
+            # A missing paper is 404; a bad `kind` is the caller's mistake, and saying
+            # "not found" about a paper that is present would be a lie about the corpus.
+            missing = "not in Cora's corpus" in str(e)
+            raise HTTPException(status_code=404 if missing else 400, detail=str(e))
         finally:
             c.close()
         return out

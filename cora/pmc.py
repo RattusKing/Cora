@@ -158,7 +158,11 @@ def _clean(text: str) -> str:
     return _WS.sub(" ", out).strip()
 
 
-_EMPTY_BRACKETS = re.compile(r"\s*[\[(]\s*[,;:\u2012-\u2015\s]*[\])]")
+# Square brackets held numbered references, so a leftover range dash belongs to them:
+# "[1-5]" becomes "[-]". Round brackets must NOT allow a dash - "(-)-epigallocatechin
+# gallate" is an enantiomer prefix, and eating it leaves "-epigallocatechin gallate",
+# text no one wrote, in a literature where that compound is everywhere.
+_EMPTY_BRACKETS = re.compile(r"\s*\[\s*[,;:\u2012-\u2015\s]*\]|\s*\(\s*[,;:\s]*\)")
 
 
 def _is_ref_marker(el: ET.Element, tag: str) -> bool:
@@ -349,11 +353,28 @@ def parse_pmc_xml(xml_text: str) -> list[dict]:
     return [parse_article(a) for a in root.iter("article")]
 
 
+def _licence_name(href: str) -> str:
+    """A short name for a licence URL, or the URL itself if it is not one Cora knows.
+
+    Creative Commons serves dedications under /publicdomain/ and licences under
+    /licenses/. Matching only the latter left CC0 rendering as the whole URL, uppercased
+    with its slashes spaced out.
+    """
+    url = (href or "").rstrip("/")
+    m = re.search(r"creativecommons\.org/licenses/([a-z-]+)(?:/([\d.]+))?", url, re.I)
+    if m:
+        return f"CC {m.group(1).upper()}" + (f" {m.group(2)}" if m.group(2) else "")
+    m = re.search(r"creativecommons\.org/publicdomain/(zero|mark)(?:/([\d.]+))?", url, re.I)
+    if m:
+        return ("CC0" if m.group(1).lower() == "zero" else "Public Domain Mark") + (
+            f" {m.group(2)}" if m.group(2) else "")
+    return url or "terms not stated"
+
+
 def licence_label(open_licence: bool, href: str, text: str) -> str:
     """One line a person can read, shown wherever full text is quoted."""
     if open_licence:
-        name = re.sub(r"^.*creativecommons\.org/licenses/", "CC ", href.rstrip("/")).upper()
-        return f"open licence ({name.replace('/', ' ')})"
+        return f"open licence ({_licence_name(href)})"
     if text:
         return "no open licence declared - readable in PMC, quote with citation, do not redistribute"
     return "no licence stated - quote with citation, do not redistribute"
@@ -401,22 +422,34 @@ def fetch(conn, pmids: list[str], refresh: bool = False, progress=None) -> dict:
     if not refresh:
         done = {r["pmid"] for r in conn.execute("SELECT pmid FROM fulltext").fetchall()}
         pmids = [p for p in pmids if p not in done]
-    out = {"asked": len(pmids), "in_pmc": 0, "stored": 0, "no_body": 0, "not_in_pmc": 0, "chars": 0}
+    out = {"asked": len(pmids), "in_pmc": 0, "stored": 0, "no_body": 0, "not_in_pmc": 0,
+           "chars": 0, "failed": 0, "kept_on_failure": 0}
     if not pmids:
         return out
 
     mapping = pmcids_for(pmids)
     out["in_pmc"] = len(mapping)
+    # On a refresh, a paper whose body is already stored must not be demoted to
+    # "not in PubMed Central" because the id converter happened not to return it this
+    # time. `store` deletes the old sections, so that would destroy a body Cora has and
+    # break every card quoting it - the converter hiccuping is not evidence about PMC.
+    held = {r["pmid"] for r in conn.execute(
+        "SELECT pmid FROM fulltext WHERE status = 'ok' AND n_sections > 0").fetchall()}
     for pmid in pmids:
-        if pmid not in mapping:
-            store(conn, pmid, "", None, "not_in_pmc")
-            out["not_in_pmc"] += 1
+        if pmid in mapping:
+            continue
+        if pmid in held:
+            out["kept_on_failure"] += 1
+            continue
+        store(conn, pmid, "", None, "not_in_pmc")
+        out["not_in_pmc"] += 1
     conn.commit()
 
     pairs = list(mapping.items())
     by_pmcid = {v: k for k, v in mapping.items()}
     for i in range(0, len(pairs), FETCH_BATCH):
         chunk = [p for _, p in pairs[i : i + FETCH_BATCH]]
+        failed: set[str] = set()
         try:
             articles = parse_pmc_xml(efetch_pmc(chunk))
         except PMCError:
@@ -427,7 +460,7 @@ def fetch(conn, pmids: list[str], refresh: bool = False, progress=None) -> dict:
                 try:
                     articles += parse_pmc_xml(efetch_pmc([one]))
                 except PMCError:
-                    continue
+                    failed.add(one)
         seen = set()
         for art in articles:
             pmid = art["pmid"] or by_pmcid.get(_pmcid(art["pmcid"]), "")
@@ -440,11 +473,21 @@ def fetch(conn, pmids: list[str], refresh: bool = False, progress=None) -> dict:
             else:
                 store(conn, pmid, mapping[pmid], art, "no_body")
                 out["no_body"] += 1
-        for pmcid in chunk:  # asked for, nothing came back
+        for pmcid in chunk:
             pmid = by_pmcid[pmcid]
-            if pmid not in seen:
-                store(conn, pmid, pmcid, None, "no_body")
-                out["no_body"] += 1
+            if pmid in seen:
+                continue
+            if pmcid in failed:
+                # The request failed; PMC said nothing about this paper. Recording
+                # "metadata only" would be a false statement that is never retried,
+                # because an already-tried paper is skipped. Leave it untried instead.
+                out["failed"] += 1
+                continue
+            if pmid in held:
+                out["kept_on_failure"] += 1
+                continue
+            store(conn, pmid, pmcid, None, "no_body")   # asked for, PMC served no body
+            out["no_body"] += 1
         conn.commit()
         if progress:
             progress(min(i + FETCH_BATCH, len(pairs)), len(pairs), out)
