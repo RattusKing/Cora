@@ -163,7 +163,7 @@ def _clean(text: str) -> str:
     # Repeat until stable: references are sometimes bracketed twice, "([48, 59-61])", and
     # one pass removes the inner pair and leaves the outer one adjacent but unexamined.
     for _ in range(4):
-        stripped = _EMPTY_BRACKETS.sub("", out)
+        stripped = _SPACE_BEFORE_PUNCT.sub("", _STRANDED.sub("", _EMPTY_BRACKETS.sub("", out)))
         if stripped == out:
             break
         out = stripped
@@ -174,10 +174,15 @@ def _clean(text: str) -> str:
 # "[1-5]" becomes "[-]". Round brackets must NOT allow a dash - "(-)-epigallocatechin
 # gallate" is an enantiomer prefix, and eating it leaves "-epigallocatechin gallate",
 # text no one wrote, in a literature where that compound is everywhere.
+# A removed marker can leave its own separators: "refs <xref/>, <xref/>." became
+# "refs , .". Only commas and semicolons stranded before closing punctuation go.
+_STRANDED = re.compile(r"\s+[,;](?=\s*[,;.)\]])")
+# ... and the space it stood in: "refs <xref/>." left "refs .".
+_SPACE_BEFORE_PUNCT = re.compile(r"[^\S\n]+(?=[.,;:)\]])")
 _EMPTY_BRACKETS = re.compile(r"\s*\[\s*[-,;:\u2012-\u2015\s]*\]|\s*\(\s*[,;:\s]*\)")
 
 
-def _is_ref_marker(el: ET.Element, tag: str) -> bool:
+def _is_ref_marker(el: ET.Element, tag: str, context: str = "") -> bool:
     """A citation marker rather than words: `<xref ref-type="bibr">58</xref>`.
 
     Rendered, these are superscripts a reader's eye skips. Inlined into the text they weld
@@ -192,7 +197,10 @@ def _is_ref_marker(el: ET.Element, tag: str) -> bool:
         # whose number is the content: dropping it leaves "(Table )". And in an
         # author-year journal the marker's own text is the citation - dropping
         # "Austad (2010)" from "As Austad (2010) noted" leaves "As noted".
-        return el.get("ref-type") == "bibr" and numeric
+        # A footnote marker is noise in the same way, and arrives as
+        # <xref ref-type="fn"><sup>2</sup></xref> - the superscript's own parent, so the
+        # superscript rule below cannot see it.
+        return el.get("ref-type") in ("bibr", "fn") and numeric
     if tag != "sup":
         return False
     # A superscript is a citation marker when it WRAPS one. A bare numeric superscript
@@ -202,14 +210,45 @@ def _is_ref_marker(el: ET.Element, tag: str) -> bool:
     # then gate-verified as a quotable methods sentence.
     if any(child.tag.split("}")[-1] == "xref" for child in el):
         return True
-    # A bare superscript listing several numbers is a run of references: an exponent is
-    # one number, never "12,13".
-    # Digits on BOTH sides: "12,13" and "12-15" are reference runs, while the leading
-    # minus of "10^-6" is part of one number.
-    return numeric and bool(re.search(r"\d\s*[-,;\u2012-\u2015]\s*\d", inner))
+    if not numeric:
+        return False
+    # A run of references ("12,13", "12-15"); an exponent is one number, and the leading
+    # minus of "10^-6" is part of it.
+    if re.search(r"\d\s*[-,;\u2012-\u2015]\s*\d", inner):
+        return True
+    # A single number after an ordinary word is a reference too. After a digit or a unit
+    # it is an exponent, and before a letter it is an isotope - both of which stay.
+    return not (el.tail or "")[:1].isalpha() and _preceding_token(context)[1] == "word"
 
 
-def _is_exponent(el: ET.Element, tag: str, parts: list[str]) -> bool:
+# Units that legitimately take a power: "25 cm^2", "10 um^3". Anything else alphabetic
+# before a superscript is an ordinary word, and a superscript after a word is a reference.
+_UNITS = {"m", "cm", "mm", "nm", "um", "\u00b5m", "km", "s", "ms", "h", "min", "g", "kg",
+          "mg", "ug", "ng", "l", "ml", "ul", "dl", "mol", "mmol", "umol", "in", "ft",
+          "hz", "khz", "v", "mv", "a", "ma", "w", "j", "n", "pa", "k", "bp", "kb", "mb",
+          "gy", "bq", "ci", "cfu", "pfu", "rpm", "e", "x", "pixel", "px"}
+
+
+def _preceding_token(text: str) -> tuple[str, str]:
+    """The token a superscript attaches to, and what kind it is.
+
+    "digit" (10^6), "unit" (cm^2), "word" (a reference marker) or "none".
+    """
+    if not text or text[-1].isspace():
+        return "", "none"
+    token = re.split(r"[\s(\[{/,;:]", text)[-1]
+    if not token:
+        return "", "none"
+    if token[-1].isdigit():
+        return token, "digit"
+    if not token[-1].isalpha():
+        return token, "none"
+    tail = re.search(r"[A-Za-z\u00b5]+$", token)
+    word = tail.group(0) if tail else token
+    return word, ("unit" if word.lower() in _UNITS else "word")
+
+
+def _is_exponent(el: ET.Element, tag: str, context: str) -> bool:
     """A kept numeric superscript that raises the thing before it to a power.
 
     Flattened into running text, "10<sup>6</sup>" reads as "106" - a number a thousand
@@ -221,8 +260,7 @@ def _is_exponent(el: ET.Element, tag: str, parts: list[str]) -> bool:
         return False
     if not re.fullmatch(r"[-\u2012-\u2015+]?\d+", "".join(el.itertext()).strip()):
         return False
-    before = next((c for c in reversed(parts) if c), "")
-    return bool(before) and (before[-1].isdigit() or before[-1].isalpha())
+    return _preceding_token(context)[1] != "word"
 
 
 def _needs_gap(parts: list[str]) -> bool:
@@ -233,7 +271,7 @@ def _needs_gap(parts: list[str]) -> bool:
     return False
 
 
-def _block_text(el: ET.Element, drop_panel_labels: bool = False) -> str:
+def _block_text(el: ET.Element, drop_panel_labels: bool = False, prefix: str = "") -> str:
     """The prose of one block, with dropped children left out entirely.
 
     `"".join(el.itertext())` would include every table cell and formula under this element.
@@ -242,13 +280,19 @@ def _block_text(el: ET.Element, drop_panel_labels: bool = False) -> str:
     `drop_panel_labels` additionally removes a caption's panel markers. It is a flag
     rather than a second walker because a second walker is how caption text came to miss
     the exponent and citation-marker rules entirely.
+
+    `prefix` is the text already emitted by the enclosing block. A nested call would
+    otherwise start blind, and a superscript that opens an <italic> or <bold> could not
+    see the word before it: "natural selection<bold><sup>2</sup></bold>" read the empty
+    context as "no word here" and marked the reference as an exponent.
     """
     parts: list[str] = []
     if el.text:
         parts.append(el.text)
     for child in el:
         tag = child.tag.split("}")[-1]
-        if _is_ref_marker(child, tag):
+        context = prefix + "".join(parts)
+        if _is_ref_marker(child, tag, context):
             if child.tail:
                 parts.append(child.tail)   # the sentence continues; only the marker goes
             continue
@@ -256,16 +300,22 @@ def _block_text(el: ET.Element, drop_panel_labels: bool = False) -> str:
             if child.tail:
                 parts.append(child.tail)
             continue
-        if tag not in DROP and tag not in CAPTION_OF:
+        if tag in DROP or tag in CAPTION_OF:
+            # Dropped, but it still SEPARATED the prose around it. Without a gap,
+            # "given by<disp-formula/>where k is" stores as "given bywhere k is" - text
+            # nobody wrote, which the gate then verifies as a verbatim sentence.
+            if _needs_gap(parts):
+                parts.append(" ")
+        else:
             # Inline children (italic, bold, sup) must join with nothing, or words break
             # apart. Block children must not: a caption's <title> run straight onto its
             # <p> reads as "...MHC-I gene families.Schematic diagram of..." - one sentence
             # in the stored text, two in the paper.
             if tag in BLOCK and _needs_gap(parts):
                 parts.append(" ")
-            if _is_exponent(child, tag, parts):
+            if _is_exponent(child, tag, context):
                 parts.append("^")
-            parts.append(_block_text(child, drop_panel_labels))
+            parts.append(_block_text(child, drop_panel_labels, context))
             if tag in BLOCK:
                 parts.append(" ")    # and after it, for the text that follows the block
         if child.tail:
@@ -361,31 +411,32 @@ def parse_article(art: ET.Element) -> dict:
     body = art.find("body")
     sections: list[dict] = []
     if body is not None:
-        loose: list[str] = []
-        first_loose_before_sec = False
+        loose: list[str] = []          # prose before the first <sec>
+        trailing: list[str] = []       # prose after it
         for child in body:
             tag = child.tag.split("}")[-1]
             if tag == "sec":
                 _walk(child, [], sections, "other")
             elif tag in PROSE:
                 t = _clean(_block_text(child))
+                bucket = trailing if sections else loose
                 if t:
-                    if not loose and not sections:
-                        first_loose_before_sec = True   # real prose, before any section
-                    loose.append(t)
-                loose.extend(_captions_under(child))
+                    bucket.append(t)
+                bucket.extend(_captions_under(child))
             elif tag in CAPTION_OF:
                 cap = _caption(child)
                 if cap:
                     loose.append(cap)
         # Some articles (letters, short reports) have no <sec> at all, only paragraphs.
+        # An opening without a heading (a letter, a short report) belongs first; an
+        # afterword (acknowledgements, a floated caption) belongs last. Merging the two
+        # into one record put the afterword ahead of the Introduction.
         if loose:
-            # Before the sections if the article opens with bare paragraphs (a letter or
-            # short report), after them if they trail it (acknowledgements, a floated
-            # caption). Pushing them to the front always put an afterword first.
-            where = 0 if first_loose_before_sec else len(sections)
-            sections.insert(where, {"kind": "other", "path": "Full text", "title": "",
-                                    "text": "\n\n".join(loose)})
+            sections.insert(0, {"kind": "other", "path": "Full text", "title": "",
+                                "text": "\n\n".join(loose)})
+        if trailing:
+            sections.append({"kind": "other", "path": "Full text (end)", "title": "",
+                             "text": "\n\n".join(trailing)})
 
     floats = art.find("floats-group")
     if floats is not None:
@@ -531,6 +582,12 @@ def fetch(conn, pmids: list[str], refresh: bool = False, progress=None) -> dict:
                     articles += parse_pmc_xml(efetch_pmc([one]))
                 except PMCError:
                     failed.add(one)
+        if not articles and not failed:
+            # The request worked but the reply carried no <article> at all - an <ERROR>
+            # body, or an empty set. PMC said nothing about these papers, so recording
+            # "metadata only" would be a false statement that is never revisited: a
+            # non-refresh run skips any paper already in `fulltext`.
+            failed.update(chunk)
         seen = set()
         for art in articles:
             pmid = art["pmid"] if art["pmid"] in mapping else by_pmcid.get(

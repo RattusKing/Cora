@@ -161,6 +161,7 @@ def _window(text: str, start: int, end: int, margin: int = CONTEXT_CHARS) -> tup
     side of the quote - which is the entire point of showing context at all.
     """
     lo, hi = max(0, start - margin), min(len(text), end + margin)
+    raw_lo, raw_hi = lo, hi
     # Search outward, not inward. The boundary wanted before the quote is the FIRST one
     # at or after `start - margin` - the furthest back that still reads cleanly. Taking
     # the nearest one instead collapses the window onto the quote: in a section with no
@@ -180,6 +181,14 @@ def _window(text: str, start: int, end: int, margin: int = CONTEXT_CHARS) -> tup
             hi = brk + 1 if brk != -1 else hi
         else:
             hi = brk
+    # Aligning to a boundary must not leave nothing to read. When the quote starts (or
+    # ends) a paragraph, the only break inside the margin is the adjacent one, and
+    # honouring it collapses the context to zero while the page goes on claiming to show
+    # the paragraphs around the quote. Fall back to the plain margin.
+    if lo >= start and raw_lo < start:
+        lo = raw_lo
+    if hi <= end and raw_hi > end:
+        hi = raw_hi
     return lo, max(hi, end)
 
 

@@ -154,8 +154,14 @@ def build_passage_index(conn, topic_keys: list[str] | None = None,
 
     stamp = conn.execute(
         "SELECT COUNT(*), COALESCE(SUM(n_chars), 0) FROM fulltext").fetchone()
-    key = (tuple(sorted(topic_keys or ())), tuple(sorted(species_keys or ())),
-           tuple(stamp))
+    topics = conn.execute("SELECT COUNT(*) FROM doc_topic").fetchone()[0]
+    # Keyed by the database file too: two corpora agreeing on (rows, chars) - two empty
+    # ones, or two freshly seeded ones - would otherwise be served each other's index.
+    # `doc_topic` is counted because adding topic rows for papers whose body is already
+    # stored changes what is in scope without changing either of the other numbers.
+    db_id = next((r[2] for r in conn.execute("PRAGMA database_list") if r[1] == "main"), "")
+    key = (db_id, tuple(sorted(topic_keys or ())), tuple(sorted(species_keys or ())),
+           tuple(stamp), topics)
     cached = _PASSAGE_CACHE.get(key)
     if cached is not None:
         return cached

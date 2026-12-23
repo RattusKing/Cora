@@ -756,7 +756,7 @@ def test_a_trailing_afterword_stays_at_the_end():
         <sec><title>Results</title><p>Lifespan rose.</p></sec>
         <p>Acknowledgements: we thank the funders.</p></body></article>""")
     assert [s["path"] for s in pmc.parse_article(art)["sections"]] == [
-        "Introduction", "Results", "Full text"]
+        "Introduction", "Results", "Full text (end)"]
 
 
 def test_a_letter_that_opens_with_prose_keeps_it_first():
@@ -809,3 +809,118 @@ def test_a_paper_that_left_the_corpus_gets_one_consistent_reason(conn_ft):
     note = review._fulltext_note({})
     assert "no longer in Cora's corpus" in note["note"]
     assert "not fetched yet" not in note["note"]
+
+
+# --- the fifth review's findings -----------------------------------------------------
+
+def test_a_dropped_block_still_separates_the_prose_around_it():
+    """A table or formula is not kept, but it stood BETWEEN two sentences.
+
+    Publisher JATS is often not pretty-printed, so the tail carries no leading space:
+    "given by<disp-formula/>where k is" stored as "given bywhere k is" - text nobody
+    wrote, which the gate then verifies as a verbatim sentence.
+    """
+    art = _article("""<sec sec-type="methods"><title>Methods</title>
+      <p>The rate is given by<disp-formula>E=mc2</disp-formula>where k is the constant.
+      Results are in<table-wrap><table><tr><td>1</td></tr></table></table-wrap>and show
+      no change.</p></sec>""")
+    text = pmc.parse_article(art)["sections"][0]["text"]
+    assert "given by where k is the constant." in text
+    assert "bywhere" not in text and "inand" not in text
+
+
+def test_a_single_reference_marker_is_not_read_as_an_exponent():
+    """The caret was applied after any letter, so in a superscript-numbered journal -
+    a large slice of this corpus - "method<sup>5</sup>" stored as "method^5"."""
+    art = _article("""<sec><title>Methods</title><p>The Petersen method<sup>5</sup> was
+      used. Seeded in 25 cm<sup>2</sup> flasks at 2 x 10<sup>6</sup> per ml, with
+      <sup>14</sup>C-glucose, at 1 x 10<sup>10</sup> M<sup>-1</sup> s<sup>-1</sup>.</p></sec>""")
+    text = pmc.parse_article(art)["sections"][0]["text"]
+    assert "The Petersen method was used." in text and "method^5" not in text
+    assert "25 cm^2 flasks at 2 x 10^6 per ml" in text    # units and digits keep theirs
+    assert "14C-glucose" in text
+    assert "1 x 10^10 M^-1 s^-1" in text
+
+
+def test_a_removed_marker_leaves_no_punctuation_behind():
+    art = _article("""<sec><title>Discussion</title><p>See <xref ref-type="table"
+      rid="t2">Table 2</xref> and refs <xref ref-type="bibr" rid="b1">48</xref>,
+      <xref ref-type="bibr" rid="b2">59-61</xref>.</p></sec>""")
+    assert "See Table 2 and refs." in pmc.parse_article(art)["sections"][0]["text"]
+
+
+def test_a_reply_carrying_no_article_is_not_read_as_no_body(conn_ft, monkeypatch):
+    """An <ERROR> body or an empty set recorded every paper in the batch as body-less,
+    permanently - a non-refresh run skips any paper already in `fulltext`."""
+    monkeypatch.setattr(pmc, "pmcids_for", lambda pmids: {"9000001": "PMC9000001",
+                                                          "9000002": "PMC9000002"})
+    monkeypatch.setattr(pmc, "efetch_pmc",
+                        lambda ids: "<pmc-articleset><Reply><ERROR>nope</ERROR></Reply></pmc-articleset>")
+    for pmid in ("9000001", "9000002"):
+        db.upsert_doc(conn_ft, {"pmid": pmid, "title": "t", "abstract": "a" * 60,
+                                "journal": "J", "pub_year": 2020, "pub_types": [],
+                                "mesh": [], "doi": "", "entrez_date": "", "flags": [],
+                                "retrieved_at": "", "snapshot_file": ""},
+                      "naked_mole_rat", "aging")
+    conn_ft.commit()
+    out = pmc.fetch(conn_ft, ["9000001", "9000002"])
+    assert out["no_body"] == 0 and out["failed"] == 2
+    assert db.fulltext_rows(conn_ft, ["9000001", "9000002"]) == {}, "a retry is still open"
+
+
+def test_an_opening_and_an_afterword_are_kept_apart():
+    art = ET.fromstring("""<article><front><article-meta>
+        <article-id pub-id-type="pmid">1</article-id></article-meta></front>
+      <body><p>This letter reports a finding.</p>
+        <sec><title>Results</title><p>Lifespan rose.</p></sec>
+        <p>We thank the staff.</p></body></article>""")
+    secs = pmc.parse_article(art)["sections"]
+    assert [s["path"] for s in secs] == ["Full text", "Results", "Full text (end)"]
+    assert "We thank" not in secs[0]["text"]
+
+
+def test_the_context_window_never_collapses_to_nothing(conn_ft):
+    """When the quote starts or ends a paragraph and its neighbour is longer than the
+    margin, the only break in range is the adjacent one - and honouring it left the page
+    claiming to show paragraphs around a quote with no context at all."""
+    text = "A" * 2040 + "\n\n" + "The quote begins this paragraph." + " tail." * 20
+    i = text.index("The quote begins")
+    lo, hi = review._window(text, i, i + 32, review.CONTEXT_CHARS)
+    assert i - lo > 1000, "no context before a quote that opens a paragraph"
+
+    text2 = "Lead sentence here. The quote ends this paragraph." + "\n\n" + "B" * 2340
+    j = text2.index("The quote ends")
+    lo2, hi2 = review._window(text2, j, j + 30, review.CONTEXT_CHARS)
+    assert hi2 - (j + 30) > 1000, "no context after a quote that closes a paragraph"
+
+
+def test_the_passage_cache_does_not_serve_one_corpus_to_another(tmp_path):
+    """The key had no database identity, so two corpora agreeing on (rows, chars) -
+    two empty ones, say - could be served each other's index."""
+    retrieve.passage_cache_clear()
+    a, b = db.connect(str(tmp_path / "a.db")), db.connect(str(tmp_path / "b.db"))
+    try:
+        assert retrieve.build_passage_index(a) is not retrieve.build_passage_index(b)
+    finally:
+        a.close(); b.close()
+
+
+def test_a_footnote_marker_is_dropped_like_a_reference():
+    """It arrives as <xref ref-type="fn"><sup>2</sup></xref> - the superscript's own
+    parent, so the superscript rule cannot see it, and "selection<sup>2</sup>" was
+    marked as an exponent of a word."""
+    art = _article("""<sec><title>Discussion</title><p>cannot be involved in natural
+      selection<xref ref-type="fn" rid="fn2"><sup>2</sup></xref>. A factor follows.</p></sec>""")
+    text = pmc.parse_article(art)["sections"][0]["text"]
+    assert "in natural selection. A factor follows." in text
+    assert "selection^2" not in text
+
+
+def test_a_superscript_in_nested_markup_still_sees_the_word_before_it():
+    """A nested walk started blind, so a superscript opening an <italic> or <bold> read
+    the empty context as "no word here" and marked a reference as an exponent."""
+    art = _article("""<sec><title>Methods</title><p>involved in natural
+      selection<bold><sup>2</sup></bold>. Size (pixel<sup>2</sup>) = 1 to infinity.</p></sec>""")
+    text = pmc.parse_article(art)["sections"][0]["text"]
+    assert "natural selection." in text and "selection^2" not in text
+    assert "(pixel^2)" in text, "a real unit power must survive"
