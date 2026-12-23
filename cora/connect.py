@@ -280,7 +280,14 @@ def submit_card(
     if used:
         flags.append(f"strong language ({', '.join(used)}) with no semantic check - "
                      "word-matching only; your verdict decides whether the sources carry it")
-    flags.append(AWAITING_HUMAN)
+    # A card whose every citation was deleted has nothing for a person to read, so it is
+    # not "awaiting" anything: asking for a verdict on zero quotes invites one, and a
+    # recorded `passed` on a card that cites nothing is exactly the kind of false assurance
+    # the check exists to prevent. `ungrounded` is already the strongest verdict available.
+    if status == "ungrounded":
+        flags.append("nothing survived the gate, so there is nothing for a person to check")
+    else:
+        flags.append(AWAITING_HUMAN)
 
     convergence = graph.card_convergence(conn, filtered.pattern, topic_keys=tks) if graph.findings_count(conn) else None
     card = Card(
@@ -377,6 +384,15 @@ def human_check(conn, card_id: str, supported: str, strength: str, note: str = "
         card = ledger.get(conn, card_id)
         if card is None:
             raise ConnectorError(f"no card {card_id}")
+        # Nothing to check: every citation was deleted, so there are no quotes to read and
+        # no verdict can mean anything. Refusing here covers all three paths (terminal,
+        # review page, connector) rather than only the one the reviewer happens to use.
+        if card.gate.n_passed == 0:
+            raise ConnectorError(
+                f"card {card_id} is ungrounded: {card.gate.n_failed} of {card.gate.n_items} "
+                "citations were deleted by the gate and none survived, so there is nothing "
+                "to read and no verdict to record. Resubmit the pattern with quotes that "
+                "are in the corpus.")
         db.log_human_check(conn, card_id, supported, strength, passed, note, via=via, commit=False)
         # The newest verdict replaces the previous one on the card: a card showing both
         # "supported=no" and "supported=yes" tells the reader nothing. Every verdict is
@@ -413,7 +429,8 @@ def _status_after_check(card, supported: str, strength: str, passed: bool) -> st
 
     A verdict judges the PATTERN against its quotes. It can never overturn the citation
     gate: a card whose quotes were all deleted has nothing to support any verdict, so
-    `ungrounded` stands whatever anyone says about it.
+    `ungrounded` stands whatever anyone says about it. `human_check` refuses such a card
+    outright; this stays as the guard behind that, so no later caller can promote one.
     """
     if card.gate.n_passed == 0:
         return "ungrounded"
@@ -459,6 +476,11 @@ def export_card(conn, card_id: str) -> dict:
     if AWAITING_HUMAN in card.flags:
         warnings.append("no independent check has been recorded for this card yet "
                         "(run human_check); it was written and submitted by the same model")
+    elif card.gate.n_passed == 0:
+        # Not "awaiting" a check - no check is possible. Without this the export of an
+        # ungrounded card would simply fall silent about the independent check.
+        warnings.append("no independent check is possible: every citation was deleted by the "
+                        "citation gate, so there was nothing for a person to read")
     else:
         # Graded by the strongest path any verdict took. Rounding `web` up to `cli` would
         # put the weaker provenance back out of sight in the one artifact that leaves Cora.

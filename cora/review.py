@@ -314,6 +314,9 @@ def card_for_review(conn, card_id: str) -> dict:
         },
         "convergence": card.convergence or [],
         "awaiting_check": AWAITING_HUMAN in card.flags,
+        # Zero surviving citations: the page must not put two verdict questions under an
+        # empty evidence section, and `human_check` refuses such a card anyway.
+        "nothing_to_judge": card.gate.n_passed == 0,
         "previous_checks": [
             {k: c[k] for k in ("supported", "strength", "passed", "note", "via", "created_at")}
             for c in checks
@@ -362,9 +365,15 @@ def queue(conn, topic_keys: list[str] | None = None, limit: int = 50) -> dict:
     tks = topics.resolve(topic_keys, conn)
     rows = ledger.list_cards(conn, include_archived=False, limit=10000, topic_keys=tks)
     done = {c["card_id"] for c in db.human_checks(conn)}
+    # A card with no surviving citation is excluded: there is nothing to read, so there is
+    # nothing to judge. `submit_card` no longer flags those as awaiting a check, but cards
+    # written before that change carry the flag, and this is also the DB-level guarantee
+    # that the queue never hands the reviewer an empty page of evidence.
     waiting = [
         r for r in rows
-        if AWAITING_HUMAN in r["card"].flags and r["card"].id not in done
+        if AWAITING_HUMAN in r["card"].flags
+        and r["card"].id not in done
+        and r["card"].gate.n_passed > 0
     ]
     # Oldest first, with the id as a tiebreak: timestamps are only second-resolution, and a
     # queue whose order shuffles between renders makes "skip" behave unpredictably.
@@ -392,9 +401,12 @@ def queue(conn, topic_keys: list[str] | None = None, limit: int = 50) -> dict:
 def render_card(card: dict, width: int = 96, colour: bool = False) -> str:
     """The same review, for a terminal. Same facts, same order, no model."""
     bold, dim, mark, off = ("\033[1m", "\033[2m", "\033[7m", "\033[0m") if colour else ("", "", "", "")
-    lines = [f"{bold}{card['pattern']}{off}", f"{dim}card {card['id']} · {card['status']} · {card['evidence_band']}{off}", ""]
+    lines = [f"{bold}{_wrap(card['pattern'], width, '')}{off}",
+             f"{dim}card {card['id']} · {card['status']} · {card['evidence_band']}{off}", ""]
     sl = card["strong_language"]
-    if sl["words"] or not sl["machine_checked"]:
+    # The strength note describes a word search over the quotes. With no quotes it would
+    # end "read the quotes and decide" under a card that has none.
+    if not card.get("nothing_to_judge") and (sl["words"] or not sl["machine_checked"]):
         lines += [f"  ! {_wrap(sl['note'], width - 4, '    ')}", ""]
     for i, e in enumerate(card["evidence"], 1):
         head = f"[{i}] PMID {e['pmid']}"
@@ -419,7 +431,8 @@ def render_card(card: dict, width: int = 96, colour: bool = False) -> str:
     if card["deleted_by_the_gate"]:
         lines.append(f"{bold}deleted by the citation gate before you saw it:{off}")
         for f in card["deleted_by_the_gate"]:
-            lines.append(f"    [{f['reason']}] PMID {f['pmid']}: \"{f['quote'][:70]}\"")
+            head = f"    [{f['reason']}] PMID {f['pmid']}: "
+            lines.append(f'{head}"{f["quote"][:max(20, width - len(head) - 2)]}"')
         lines.append("")
     lines.append(f"against: {_wrap(card['objection'], width - 9, '         ')}")
     lines.append(f"desk:    {_wrap(card['desk_check'], width - 9, '         ')}")
@@ -428,6 +441,14 @@ def render_card(card: dict, width: int = 96, colour: bool = False) -> str:
         lines.append("already recorded:")
         for c in card["previous_checks"]:
             lines.append(f"    {c['created_at'][:10]} supported={c['supported']} strength={c['strength']} ({c['via']})")
+    if card.get("nothing_to_judge"):
+        g = card["gate"]
+        body = (f"{g['deleted']} of {g['submitted']} citations were deleted by the gate and none "
+                "survived, so there is nothing here to read. The card is ungrounded and no "
+                "verdict can change that - resubmit the pattern with quotes that are in the "
+                "corpus.")
+        lines += ["", f"{bold}no verdict to give:{off}", f"  {_wrap(body, width - 2, '  ')}"]
+        return "\n".join(lines)
     lines += ["", "your verdict:"]
     for q in card["questions"]:
         opts = " | ".join(f"{o['value']} ({o['help']})" for o in q["options"])

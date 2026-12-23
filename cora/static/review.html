@@ -106,6 +106,9 @@
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 let QUEUE = [], CARD = null, PICK = {supported:null, strength:null}, BUSY = false, TOTAL = 0;
+// Cards that failed to load. Skipping one has to outlive a reload of the queue, or a card
+// Cora cannot render sits at the head of the list and is handed back on every refetch.
+const BROKEN = new Set();
 
 async function api(path, opts) {
   const r = await fetch(path, Object.assign({headers:{'content-type':'application/json'}}, opts||{}));
@@ -116,8 +119,13 @@ async function api(path, opts) {
 
 async function load() {
   try {
+    // ?card=<id> opens one card by name, in or out of the queue - `cora review` and the
+    // ledger both print ids, and pasting one in should work.
+    const want = new URLSearchParams(location.search).get('card');
     const q = await api('/api/review/queue');
-    QUEUE = q.cards; TOTAL = q.n_waiting;
+    QUEUE = q.cards.filter(c => !BROKEN.has(c.id));
+    TOTAL = Math.max(0, q.n_waiting - BROKEN.size);
+    if (want) return show(want);
     if (!QUEUE.length) return renderEmpty(q);
     await show(QUEUE[0].id);
   } catch (e) { $('#main').innerHTML = `<p class="err">${esc(e.message)}</p>`; }
@@ -127,6 +135,8 @@ function renderEmpty(q) {
   $('#progress').textContent = 'nothing waiting';
   $('#main').innerHTML = `<div class="empty">
     <p><b>No cards are waiting for your verdict.</b></p>
+    ${BROKEN.size ? `<p class="err">${BROKEN.size} card(s) could not be loaded and were
+      skipped — they are still waiting, and <code>cora review &lt;id&gt;</code> will say why.</p>` : ''}
     <p class="meta">Cards drafted through the connector appear here until you have read their
     sources and judged them. Topics in scope: ${esc((q.topics||[]).join(', '))}.</p>
     <p><a href="/">Back to all cards</a></p></div>`;
@@ -143,17 +153,24 @@ async function show(id) {
     $('#main').innerHTML = `<div class="banner bad"><b>This card could not be loaded.</b>
         ${esc(e.message)}</div>
       <div class="bar">${rest.length
-        ? `<button class="primary" onclick="QUEUE = QUEUE.filter(c=>c.id!=='${esc(id)}'); next()">
+        ? `<button class="primary" data-act="drop" data-id="${esc(id)}">
             Skip it and review the next (${rest.length} left)</button>`
         : '<a href="/">Back to all cards</a>'}</div>`;
     return;
   }
-  const i = Math.max(0, QUEUE.findIndex(c => c.id === id));
-  const more = TOTAL > QUEUE.length ? ` of ${TOTAL} waiting` : '';
-  $('#progress').textContent = QUEUE.length === 1 && !more
-    ? '1 card waiting' : `card ${i+1} of ${QUEUE.length}${more || ' waiting'}`;
+  const i = QUEUE.findIndex(c => c.id === id);
+  $('#progress').textContent = i < 0
+    ? (TOTAL ? `this card · ${TOTAL} waiting` : 'this card')   // opened by name, not from the queue
+    : progressText(i);
   render();
   window.scrollTo(0,0);
+}
+
+// The index counts within the loaded page, the total across the whole queue: pasted
+// together they read as "card 1 of 50 of 120 waiting", which is neither number.
+function progressText(i) {
+  if (TOTAL > QUEUE.length) return `card ${i+1} of ${TOTAL} waiting (${QUEUE.length} loaded)`;
+  return TOTAL === 1 ? '1 card waiting' : `card ${i+1} of ${TOTAL} waiting`;
 }
 
 function paperBlock(e) {
@@ -188,12 +205,12 @@ function questionBlock(q) {
   return `<div class="q">
     <div class="question">${esc(q.question)}</div>
     <div class="meta">${q.key === 'supported'
-      ? (CARD.evidence.every(e => e.context.highlighted)
+      ? (CARD.evidence.length && CARD.evidence.every(e => e.context.highlighted)
           ? 'Read the highlighted sentences in context above, not the claim.'
           : 'Read the quotes above against their papers, not the claim. Some could not be marked in place.')
       : 'A claim that says more than its sources fails the card.'}</div>
     ${q.options.map((o,n) => `<button class="choice" data-k="${esc(q.key)}" data-v="${esc(o.value)}"
-        aria-pressed="false" onclick="pick('${esc(q.key)}','${esc(o.value)}')">
+        aria-pressed="false">
         <kbd>${keys[n]}</kbd><b>${esc(o.label)}</b><span class="help">${esc(o.help)}</span></button>`).join('')}
   </div>`;
 }
@@ -203,7 +220,10 @@ function render() {
   const sl = c.strong_language || {};
   // The headline belongs only to the case it describes: a judged card carrying a strong
   // word was being told, in bold above the verdict buttons, that nothing had checked it.
-  const strongBanner = !sl.machine_checked
+  // A card with no surviving citation has no quotes for any of this to be about, so the
+  // strength note - which describes a word search over the quotes - is left off it.
+  const strongBanner = c.nothing_to_judge ? ''
+    : !sl.machine_checked
     ? `<div class="banner warn"><b>No model checked this claim's strength.</b> ${esc(sl.note || '')}</div>`
     : ((sl.words && sl.words.length)
         ? `<div class="banner info"><b>This claim uses strong language.</b> ${esc(sl.note || '')}</div>` : '');
@@ -225,18 +245,26 @@ function render() {
 
   $('#main').innerHTML = `
     <div class="claim">
-      <div class="label">The claim you are judging</div>
+      <div class="label">${c.nothing_to_judge
+        ? 'A claim Cora could not check' : 'The claim you are judging'}</div>
       <div class="text">${esc(c.pattern)}</div>
       <div class="meta" style="margin-top:8px">${esc(c.evidence_band)} · status ${esc(c.status)}
         · ${esc((c.topics||[]).join(', '))}
         ${c.gate && c.gate.deleted ? `· <span class="note high">${c.gate.verified} of
           ${c.gate.submitted} citations survived the gate</span>` : ''}</div>
     </div>
-    <div class="banner info"><b>Cora checked that these words appear in these papers.</b>
-      It cannot tell whether they mean what the claim says — that is what you are deciding.</div>
+    ${c.nothing_to_judge
+      ? `<div class="banner bad"><b>There is nothing here for you to judge.</b>
+          Every citation on this card was deleted by the citation gate, so Cora has no quote
+          to put in front of you and there is no verdict to record. The card stays
+          <b>ungrounded</b>, which is already the strongest thing that can be said about it.
+          <span class="meta">Nothing you could answer here would change that, so the questions
+          are not shown.</span></div>`
+      : `<div class="banner info"><b>Cora checked that these words appear in these papers.</b>
+          It cannot tell whether they mean what the claim says — that is what you are deciding.</div>`}
     ${strongBanner}${prev}
-    <h2 style="font-size:15px;color:var(--muted);text-transform:uppercase;letter-spacing:.06em;margin:22px 0 0">
-      The evidence, in its own context</h2>
+    ${c.evidence.length ? `<h2 style="font-size:15px;color:var(--muted);text-transform:uppercase;letter-spacing:.06em;margin:22px 0 0">
+      The evidence, in its own context</h2>` : ''}
     ${c.evidence.map(paperBlock).join('')}
     ${dropped}
     <div class="paper">
@@ -244,7 +272,15 @@ function render() {
       <div class="meta" style="margin-top:6px"><b>Suggested desk check:</b> ${esc(c.desk_check)}</div>
       ${conv ? `<div class="meta" style="margin-top:6px"><b>Convergence Cora computed:</b></div>${conv}` : ''}
     </div>
-    <h2 style="font-size:15px;color:var(--muted);text-transform:uppercase;letter-spacing:.06em;margin:22px 0 0">
+    ${c.nothing_to_judge
+      ? `<div class="bar">
+          <button class="primary" data-act="next">${QUEUE.length > 1
+            ? 'On to the next card' : 'Back to all cards'}</button>
+          <span class="spacer"></span>
+          <span class="meta">Resubmitting the pattern with quotes that are in the corpus is
+          what fixes this.</span>
+        </div>`
+      : `<h2 style="font-size:15px;color:var(--muted);text-transform:uppercase;letter-spacing:.06em;margin:22px 0 0">
       Your verdict</h2>
     ${c.questions.map(questionBlock).join('')}
     <div class="q">
@@ -253,16 +289,38 @@ function render() {
       <textarea id="note" placeholder="e.g. read the methods — n=6, and the effect is in males only"></textarea>
     </div>
     <div class="bar">
-      <button class="primary" id="save" disabled onclick="save()">Record my verdict</button>
-      <button onclick="skip()">Skip for now <kbd>s</kbd></button>
+      <button class="primary" id="save" disabled data-act="save">Record my verdict</button>
+      <button data-act="skip">Skip for now <kbd>s</kbd></button>
       <span class="spacer"></span>
       <span class="meta" id="hint">Answer the two questions below to record.</span>
-    </div>
+    </div>`}
     <div class="err" id="err"></div>`;
   syncButtons();
 }
 
-function pick(k, v) { PICK[k] = PICK[k] === v ? null : v; syncButtons(); }
+// One delegated listener in place of inline onclick handlers. An HTML attribute is decoded
+// before its body is parsed as JavaScript, so entity-escaping a quote inside onclick="…"
+// buys nothing: the only safe version is not to build code out of values at all.
+document.addEventListener('click', ev => {
+  const b = ev.target.closest('button');
+  if (!b) return;
+  if (b.classList.contains('choice')) return pick(b.dataset.k, b.dataset.v);
+  const act = b.dataset.act;
+  if (act === 'save') save();
+  else if (act === 'skip') skip();
+  else if (act === 'next') next();
+  else if (act === 'drop') {
+    BROKEN.add(b.dataset.id);
+    QUEUE = QUEUE.filter(c => c.id !== b.dataset.id);
+    TOTAL = Math.max(0, TOTAL - 1);
+    next();
+  }
+});
+
+function pick(k, v) {
+  if (!CARD || CARD.nothing_to_judge) return;   // no quotes to judge: nothing to answer
+  PICK[k] = PICK[k] === v ? null : v; syncButtons();
+}
 
 function syncButtons() {
   document.querySelectorAll('button.choice').forEach(b =>
@@ -277,37 +335,47 @@ function syncButtons() {
 }
 
 async function save() {
-  if (!PICK.supported || !PICK.strength || BUSY) return;
+  if (!CARD || CARD.nothing_to_judge || !PICK.supported || !PICK.strength || BUSY) return;
   BUSY = true; syncButtons(); $('#err').textContent = '';
   try {
     const res = await api('/api/review/' + CARD.id, {method:'POST', body: JSON.stringify({
       supported: PICK.supported, strength: PICK.strength, note: ($('#note')||{}).value || ''})});
+    // Only a card the queue handed out was counted in TOTAL; one opened by name was not.
+    const wasQueued = QUEUE.some(c => c.id === CARD.id);
     QUEUE = QUEUE.filter(c => c.id !== CARD.id);
+    if (wasQueued) TOTAL = Math.max(0, TOTAL - 1);
     BUSY = false;
     // The keydown handler outlives this render; without clearing the card, Enter would
     // post the same verdict again - with #note gone, replacing the reviewer's reasoning
     // with a blank one in the audit trail.
     CARD = null; PICK = {supported:null, strength:null};
     const kept = res.recorded.passed;
-    $('#progress').textContent = QUEUE.length ? `${QUEUE.length} still waiting` : 'nothing waiting';
+    $('#progress').textContent = TOTAL ? `${TOTAL} still waiting` : 'nothing waiting';
     $('#main').innerHTML = `<div class="banner ${kept ? 'good' : 'warn'}">
         <b>Recorded.</b> The card is now <b>${esc(res.status)}</b>${kept ? '' : ' — it will not export clean'}.
         Stored as recorded in this page: this endpoint has no sign-in, so Cora notes where the
         verdict came from rather than vouching for who typed it.
         <span class="meta">(<code>cora check ${esc(res.card_id)} …</code> at a terminal records
         one as typed by you.)</span></div>
-      <div class="bar"><button class="primary" onclick="next()">
-        ${QUEUE.length ? 'Next card (' + QUEUE.length + ' left)' : 'Done — back to the ledger'}</button></div>`;
+      <div class="bar"><button class="primary" data-act="next">
+        ${TOTAL ? 'Next card (' + TOTAL + ' left)' : 'Done — back to the ledger'}</button></div>`;
   } catch (e) { BUSY = false; syncButtons(); $('#err').textContent = e.message; }
 }
 
-function next() { QUEUE.length ? show(QUEUE[0].id) : (window.location.href = '/'); }
+function next() {
+  if (QUEUE.length) return show(QUEUE[0].id);
+  // The queue is one page of a longer list: finishing the page is not finishing the work,
+  // so fetch the next batch rather than dropping the reviewer back at the ledger.
+  if (TOTAL > 0) return load();
+  window.location.href = '/';
+}
 function skip() {
   if (QUEUE.length < 2) {   // skipping the only card does not make the queue empty
     $('#err').textContent = 'This is the only card waiting, so there is nothing to skip to.';
     return;
   }
   const i = QUEUE.findIndex(c => c.id === CARD.id);
+  if (i < 0) return show(QUEUE[0].id);   // opened by name: there is nothing to rotate
   QUEUE.push(QUEUE.splice(i,1)[0]);
   show(QUEUE[0].id);
 }

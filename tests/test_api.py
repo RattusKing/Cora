@@ -176,3 +176,28 @@ def test_a_verdict_from_the_page_is_recorded_as_coming_from_the_page(client, db_
     bad = client.post(f"/api/review/{card['id']}", json={"supported": "maybe", "strength": "equal"})
     assert bad.status_code == 400
     assert client.post("/api/review/nosuch", json={"supported": "yes", "strength": "equal"}).status_code == 400
+
+
+def test_the_page_endpoints_refuse_a_card_with_nothing_to_judge(client, db_file):
+    """The HTTP path is unauthenticated, so the refusal has to live in the endpoint, not
+    only in the page that normally hides the buttons."""
+    from cora import connect, db
+
+    c = db.connect(str(db_file))
+    card = connect.submit_card(
+        c, query="fabricated", pattern="Hyaluronan proves naked mole-rats cannot develop cancer",
+        evidence=[{"pmid": "9999999", "quote": "A quote that is nowhere in the corpus at all."}],
+        objection="None.", desk_check="None.")
+    c.close()
+    assert card["status"] == "ungrounded"
+
+    assert client.get("/api/review/queue").json()["n_waiting"] == 0   # never offered
+    d = client.get(f"/api/review/{card['id']}").json()                # but readable by id
+    assert d["nothing_to_judge"] is True and d["evidence"] == []
+
+    r = client.post(f"/api/review/{card['id']}", json={"supported": "yes", "strength": "equal"})
+    assert r.status_code == 400 and "nothing to read" in r.json()["detail"]
+
+    c = db.connect(str(db_file))
+    assert db.human_checks(c, card["id"]) == []
+    c.close()

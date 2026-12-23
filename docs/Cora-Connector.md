@@ -76,11 +76,17 @@ only check was relayed. Every verdict is kept, so a later `cora check` at a term
 overrides without erasing.
 
 **The independent check cannot be the same model.** A connector has no second model to judge
-the pattern, and asking the drafting model to grade its own work is worth nothing. So every
+the pattern, and asking the drafting model to grade its own work is worth nothing. So a
 connector card is flagged `awaiting independent human check`, `export_card` warns while that
 flag stands, and `human_check` (or `cora check <id> <supported> <strength>`) records the
-person's verdict. A "no" or a "stronger" demotes the card. This is the smallest honest
-version of the review page sketched in conversation; the page itself is still to build.
+person's verdict. A "no" or a "stronger" demotes the card.
+
+One card never gets that flag: an `ungrounded` one, whose every citation the gate deleted.
+It has no quotes, so there is nothing for a reader to read, and a recorded `passed` on a
+card that cites nothing would be exactly the false assurance the check exists to prevent.
+`human_check` refuses it on all three paths, the review queue never offers it, and the
+export says no independent check is *possible* rather than falling silent. `ungrounded` is
+already the strongest thing that can be said about such a card.
 
 **A retry must not flatter the fabrication rate.** When the gate rejects a quote, the caller
 fixes it and resubmits — so counting every submission would make the rate *improve* the more
@@ -155,6 +161,16 @@ across characters), and a wrong highlight would be worse than none - it would sh
 reader something Cora never checked. Where it cannot be placed, the whole abstract is shown
 with a note. Measured on the real 662-abstract corpus: 1,730 of 1,730 quotes highlighted
 exactly, none wrong.
+
+**The page builds no JavaScript out of values.** An HTML attribute is decoded *before* its
+body is parsed as JavaScript, so entity-escaping a quote inside `onclick="..."` protects
+nothing. The page carries no inline handler at all: one delegated click listener reads
+`data-` attributes, and a test fails the build if an `on*=` attribute reappears.
+
+**A card with nothing to judge is not offered.** Where one is reached by name
+(`/review?card=<id>`, or `cora review <id>`), the page names it *a claim Cora could not
+check*, says why, and shows no verdict buttons — rather than putting two questions under an
+empty evidence section.
 
 ## Standing rule
 

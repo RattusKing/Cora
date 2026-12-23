@@ -424,8 +424,16 @@ def test_a_verdict_cannot_overturn_the_citation_gate(conn):
     any verdict to be about."""
     card = _submit(conn, evidence=[{"pmid": "9999999", "quote": "Not in the corpus, but long enough."}])
     assert card["status"] == "ungrounded"
-    connect.human_check(conn, card["id"], "yes", "equal")
+
+    # The verdict is refused outright: there is nothing to read, so nothing to judge.
+    with pytest.raises(connect.ConnectorError):
+        connect.human_check(conn, card["id"], "yes", "equal")
     assert ledger.get(conn, card["id"]).status == "ungrounded"
+    assert db.human_checks(conn, card["id"]) == []
+
+    # and behind that refusal, the rule that a verdict can never promote such a card
+    stored = ledger.get(conn, card["id"])
+    assert connect._status_after_check(stored, "yes", "equal", True) == "ungrounded"
 
 
 def test_strong_language_is_surfaced_even_when_a_quote_happens_to_contain_the_word(conn):

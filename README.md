@@ -138,7 +138,7 @@ The card is flagged `strong language … with no semantic check` when this appli
 CLI path (`cora ask`) remains the one with a real second model judging the claim.
 
 **The independent check is yours**, and there is a page for doing it. A connector has no
-second model, and the drafting model cannot grade its own work — so every card is flagged
+second model, and the drafting model cannot grade its own work — so a card is flagged
 `awaiting independent human check` until you read the sources and judge it:
 
 ```bash
@@ -160,6 +160,11 @@ Two questions, keyboard shortcuts `1`–`6`, `s` to skip, `Enter` to record.
 
 `stronger` means the pattern claims more than its sources do, and demotes the card.
 `export_card` warns while no verdict has been recorded.
+
+One card is never put in front of you: an `ungrounded` one, whose every citation the gate
+deleted. There are no quotes to read, so there is nothing to judge — asking anyway would
+invite a verdict on nothing. Cora refuses the verdict instead, and the card stays
+`ungrounded`, which already says more than any verdict could.
 
 Your assistant can also record the verdict for you, but Cora labels it as **relayed by the
 assistant** rather than typed by you — a verdict passed on by a model is still a model's

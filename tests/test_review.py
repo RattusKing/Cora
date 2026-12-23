@@ -425,3 +425,86 @@ def test_the_returned_note_does_not_overclaim_for_a_page_verdict(conn):
     assert "no authentication" in web["note"] and "cannot tell who entered it" in web["note"]
     cli = connect.human_check(conn, card["id"], "yes", "equal", via="cli")
     assert "no authentication" not in cli["note"]
+
+
+# --- a card with nothing to judge ---------------------------------------------------
+#
+# A card whose every citation was deleted by the gate carries no quotes at all. Asking a
+# person "do the quotes support this pattern?" over an empty evidence section invites a
+# verdict on nothing, and a recorded `passed` on a card that cites nothing is precisely the
+# false assurance the independent check exists to prevent.
+
+
+def _ungrounded(conn, **over):
+    card = _submit(conn, evidence=[{"pmid": "9999999", "quote": "Not in the corpus, but long enough to pass."}], **over)
+    assert card["status"] == "ungrounded" and card["evidence"] == []
+    return card
+
+
+def test_an_ungrounded_card_is_not_marked_as_awaiting_a_check(conn):
+    card = _ungrounded(conn)
+    flags = ledger.get(conn, card["id"]).flags
+    assert connect.AWAITING_HUMAN not in flags
+    assert any("nothing for a person to check" in f for f in flags)
+    assert card["awaiting_human_check"] is False
+
+
+def test_a_verdict_on_a_card_with_no_quotes_is_refused(conn):
+    """On every path: the terminal, the review page and the connector all go through here."""
+    card = _ungrounded(conn)
+    for via in connect.VIA:
+        with pytest.raises(connect.ConnectorError) as e:
+            connect.human_check(conn, card["id"], "yes", "equal", via=via)
+        assert "ungrounded" in str(e.value) and "nothing to read" in str(e.value)
+    assert db.human_checks(conn, card["id"]) == []
+    assert ledger.get(conn, card["id"]).status == "ungrounded"
+
+
+def test_the_queue_never_offers_a_card_with_no_quotes(conn):
+    """Including one stored before `submit_card` stopped flagging them: the queue is the
+    guarantee, not the flag."""
+    legacy = _ungrounded(conn)
+    stored = ledger.get(conn, legacy["id"])
+    stored.flags = [f for f in stored.flags if "nothing for a person" not in f] + [connect.AWAITING_HUMAN]
+    ledger.update_card(conn, stored)
+    assert connect.AWAITING_HUMAN in ledger.get(conn, legacy["id"]).flags
+
+    real = _submit(conn, query="has a quote")
+    q = review.queue(conn)
+    assert [c["id"] for c in q["cards"]] == [real["id"]]
+    assert q["n_waiting"] == 1
+
+
+def test_the_review_says_there_is_nothing_to_judge(conn):
+    card = review.card_for_review(conn, _ungrounded(conn)["id"])
+    assert card["nothing_to_judge"] is True and card["evidence"] == []
+    assert card["gate"] == {"submitted": 1, "verified": 0, "deleted": 1}
+
+    text = review.render_card(card)
+    assert "no verdict to give" in text and "none survived" in text
+    assert "your verdict:" not in text and "cora check" not in text
+
+    # and a card that does have a quote still asks the questions
+    ok = review.card_for_review(conn, _submit(conn, query="ok")["id"])
+    assert ok["nothing_to_judge"] is False
+    assert "your verdict:" in review.render_card(ok)
+
+
+def test_the_export_of_an_ungrounded_card_says_no_check_is_possible(conn):
+    warnings = connect.export_card(conn, _ungrounded(conn)["id"])["warnings"]
+    assert any("not clean to cite" in w for w in warnings)
+    assert any("no independent check is possible" in w for w in warnings)
+    # not the "run human_check" wording: running it is refused
+    assert not any("run human_check" in w for w in warnings)
+
+
+def test_the_page_builds_no_javascript_out_of_values(conn):
+    """An HTML attribute is decoded before its body is parsed as JavaScript, so escaping a
+    quote inside onclick="..." protects nothing. The page carries no inline handler at all."""
+    import re
+    from pathlib import Path
+
+    page = (Path(review.__file__).parent / "static" / "review.html").read_text(encoding="utf-8")
+    code = "\n".join(l for l in page.splitlines() if not l.lstrip().startswith("//"))
+    assert not re.search(r"\bon[a-z]+\s*=", code), "an inline event-handler attribute is back"
+    assert "data-act=" in page and "addEventListener('click'" in page
