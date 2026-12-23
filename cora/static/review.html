@@ -65,7 +65,11 @@
   .note.high { color:#7d2b22; } .note.medium { color:#6d4310; } .note.low { color:var(--muted); }
 
   .abstract { font-size:15px; line-height:1.65; color:#55554f; background:#fcfcfa;
-              border:1px solid var(--line); border-radius:8px; padding:12px 14px; margin-top:8px; }
+              border:1px solid var(--line); border-radius:8px; padding:12px 14px; margin-top:8px;
+              /* Sections are stored with blank lines between paragraphs, and the window is
+                 deliberately cut at those breaks. Without this, HTML folds them to spaces
+                 and "the paragraphs around the quote" arrive as one block. */
+              white-space:pre-wrap; overflow-wrap:break-word; }
   .abstract mark { background:var(--mark); color:var(--ink); font-weight:600;
                    box-shadow:0 0 0 1px var(--markline) inset; border-radius:3px; padding:1px 2px; }
   .unplaced { border-left:3px solid var(--warn); }

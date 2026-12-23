@@ -136,9 +136,29 @@ def snippet(text: str, query: str, width: int = SNIPPET) -> str:
     return cut.strip()
 
 
+# Rebuilding tokenises the whole stored body - 14M characters across 6,000 sections on a
+# single-topic corpus, more with several enabled. A connector calls `search_passages`
+# repeatedly in one conversation, and paying that each time reads as a hang. Keyed by the
+# scope and by how much text is stored, so an ingest or a `--refresh` invalidates it.
+_PASSAGE_CACHE: dict[tuple, PassageIndex] = {}
+_PASSAGE_CACHE_MAX = 4
+
+
+def passage_cache_clear() -> None:
+    _PASSAGE_CACHE.clear()
+
+
 def build_passage_index(conn, topic_keys: list[str] | None = None,
                         species_keys: list[str] | None = None) -> PassageIndex:
     from . import db
+
+    stamp = conn.execute(
+        "SELECT COUNT(*), COALESCE(SUM(n_chars), 0) FROM fulltext").fetchone()
+    key = (tuple(sorted(topic_keys or ())), tuple(sorted(species_keys or ())),
+           tuple(stamp))
+    cached = _PASSAGE_CACHE.get(key)
+    if cached is not None:
+        return cached
 
     where, args = [], []
     if topic_keys:
@@ -155,4 +175,8 @@ def build_passage_index(conn, topic_keys: list[str] | None = None,
     species = db.species_by_pmid(conn, [r["pmid"] for r in rows]) if rows else {}
     for r in rows:
         r["species"] = species.get(r["pmid"], [])
-    return PassageIndex(rows)
+    index = PassageIndex(rows)
+    if len(_PASSAGE_CACHE) >= _PASSAGE_CACHE_MAX:
+        _PASSAGE_CACHE.pop(next(iter(_PASSAGE_CACHE)))
+    _PASSAGE_CACHE[key] = index
+    return index

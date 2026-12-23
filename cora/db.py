@@ -391,15 +391,31 @@ def docs_by_pmid(conn: sqlite3.Connection, pmids: list[str], fulltext: bool = Tr
     return docs
 
 
+# SQLite built before 3.32 caps a statement at 999 host parameters. A passage index over
+# a multi-topic corpus asks about several thousand PMIDs at once, so the binding has to be
+# chunked - otherwise `search_passages` raises "too many SQL variables" on exactly the
+# older interpreters `requires-python = ">=3.10"` still admits.
+SQL_VARS = 900
+
+
+def _in_chunks(conn, sql: str, pmids: list[str], extra: list | None = None):
+    """Run `sql` once per chunk of PMIDs, so no statement exceeds the parameter cap.
+
+    `sql` must contain a single `{marks}` placeholder for the IN list.
+    """
+    for i in range(0, len(pmids), SQL_VARS):
+        chunk = pmids[i : i + SQL_VARS]
+        marks = ",".join("?" * len(chunk))
+        yield from conn.execute(sql.format(marks=marks), list(chunk) + list(extra or []))
+
+
 def species_by_pmid(conn: sqlite3.Connection, pmids: list[str]) -> dict[str, list[str]]:
     if not pmids:
         return {}
     uniq = sorted(set(pmids))
-    marks = ",".join("?" * len(uniq))
     out: dict[str, list[str]] = {}
-    for r in conn.execute(
-        f"SELECT pmid, species_key FROM doc_species WHERE pmid IN ({marks}) ORDER BY pmid, species_key", uniq
-    ).fetchall():
+    for r in _in_chunks(conn, "SELECT pmid, species_key FROM doc_species "
+                              "WHERE pmid IN ({marks}) ORDER BY pmid, species_key", uniq):
         out.setdefault(r["pmid"], []).append(r["species_key"])
     return out
 
@@ -407,12 +423,9 @@ def species_by_pmid(conn: sqlite3.Connection, pmids: list[str]) -> dict[str, lis
 def sections_by_pmid(conn: sqlite3.Connection, pmids: list[str]) -> dict[str, list[dict]]:
     if not pmids:
         return {}
-    marks = ",".join("?" * len(pmids))
     out: dict[str, list[dict]] = {}
-    for r in conn.execute(
-        f"SELECT pmid, ord, kind, path, text FROM fulltext_section WHERE pmid IN ({marks}) ORDER BY pmid, ord",
-        list(pmids),
-    ).fetchall():
+    for r in _in_chunks(conn, "SELECT pmid, ord, kind, path, text FROM fulltext_section "
+                              "WHERE pmid IN ({marks}) ORDER BY pmid, ord", list(pmids)):
         out.setdefault(r["pmid"], []).append(dict(r))
     return out
 
@@ -426,11 +439,8 @@ def have_fulltext(conn: sqlite3.Connection, pmids: list[str]) -> set[str]:
     """
     if not pmids:
         return set()
-    marks = ",".join("?" * len(pmids))
-    rows = conn.execute(
-        f"SELECT DISTINCT pmid FROM fulltext_section WHERE pmid IN ({marks})", list(pmids)
-    ).fetchall()
-    return {r["pmid"] for r in rows}
+    return {r["pmid"] for r in _in_chunks(
+        conn, "SELECT DISTINCT pmid FROM fulltext_section WHERE pmid IN ({marks})", list(pmids))}
 
 
 def fulltext_rows(conn: sqlite3.Connection, pmids: list[str] | None = None) -> dict[str, dict]:

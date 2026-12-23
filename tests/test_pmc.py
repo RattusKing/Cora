@@ -722,3 +722,90 @@ def test_a_caption_sentence_may_begin_with_the_word_a():
       <fig><caption><p><bold>a</bold> Genomic organization here.</p></caption></fig></p></sec>""")
     text = pmc.parse_article(panel)["sections"][0]["text"]
     assert "Genomic organization here." in text and "a Genomic" not in text
+
+
+# --- the fourth review's findings ----------------------------------------------------
+
+def test_a_caption_gets_the_same_rules_as_a_paragraph():
+    """Captions had their own walker, which never learned the rules.
+
+    So the measurement bug fixed for <p> text was still live in caption prose - and
+    captions are stored and quotable exactly like any other block. One walker now, with
+    panel-label stripping as a flag rather than a second implementation.
+    """
+    inner = ("Cells were seeded at 2 x 10<sup>6</sup> per ml in 25 cm<sup>2</sup> flasks, "
+             'as reported<sup><xref ref-type="bibr" rid="b12">12</xref></sup> previously.')
+    para = _article(f"<sec><title>Methods</title><p>{inner}</p></sec>")
+    cap = _article(f"""<sec><title>Methods</title><p>Lead.<fig><caption><p><bold>a</bold>
+          {inner}</p></caption></fig></p></sec>""")
+    para_text = pmc.parse_article(para)["sections"][0]["text"]
+    cap_text = pmc.parse_article(cap)["sections"][0]["text"]
+    assert "2 x 10^6 per ml in 25 cm^2 flasks" in para_text
+    assert "2 x 10^6 per ml in 25 cm^2 flasks" in cap_text, "caption text bypassed the rules"
+    assert "reported12" not in cap_text
+    assert "a Cells were seeded" not in cap_text      # the panel marker still goes
+
+
+def test_a_trailing_afterword_stays_at_the_end():
+    """The flag was tripped by a leading <fig> that contributes no prose, so an
+    acknowledgement at the end of the body still jumped ahead of the Introduction."""
+    art = ET.fromstring("""<article><front><article-meta>
+        <article-id pub-id-type="pmid">1</article-id></article-meta></front>
+      <body><fig><graphic/></fig>
+        <sec><title>Introduction</title><p>Background here.</p></sec>
+        <sec><title>Results</title><p>Lifespan rose.</p></sec>
+        <p>Acknowledgements: we thank the funders.</p></body></article>""")
+    assert [s["path"] for s in pmc.parse_article(art)["sections"]] == [
+        "Introduction", "Results", "Full text"]
+
+
+def test_a_letter_that_opens_with_prose_keeps_it_first():
+    art = ET.fromstring("""<article><front><article-meta>
+        <article-id pub-id-type="pmid">1</article-id></article-meta></front>
+      <body><p>This letter reports a finding.</p>
+        <sec><title>Results</title><p>Lifespan rose.</p></sec></body></article>""")
+    assert [s["path"] for s in pmc.parse_article(art)["sections"]] == ["Full text", "Results"]
+
+
+def test_pmid_lookups_survive_more_rows_than_sqlite_takes_parameters(conn_ft):
+    """SQLite before 3.32 caps a statement at 999 host parameters, and a passage index
+    over a multi-topic corpus asks about several thousand PMIDs at once."""
+    pmids = [r["pmid"] for r in conn_ft.execute("SELECT DISTINCT pmid FROM fulltext_section")]
+    assert pmids
+    full = db.species_by_pmid(conn_ft, pmids)
+    original = db.SQL_VARS
+    try:
+        db.SQL_VARS = 2                       # force many chunks
+        assert db.species_by_pmid(conn_ft, pmids) == full
+        assert db.have_fulltext(conn_ft, pmids) == set(pmids)
+        assert set(db.sections_by_pmid(conn_ft, pmids)) == set(pmids)
+    finally:
+        db.SQL_VARS = original
+
+
+def test_the_passage_index_is_reused_until_the_text_changes(conn_ft):
+    """Rebuilding tokenises the whole stored body on every `search_passages` call."""
+    retrieve.passage_cache_clear()
+    first = retrieve.build_passage_index(conn_ft, ["aging"], None)
+    assert retrieve.build_passage_index(conn_ft, ["aging"], None) is first
+
+    sections = [dict(s) for s in db.sections_by_pmid(conn_ft, ["1000001"])["1000001"]]
+    sections[0]["text"] += " One more stored sentence to change the character count."
+    pmc.store(conn_ft, "1000001", "PMC1", {"sections": sections, "licence_href": "",
+                                           "licence_text": "", "open_licence": True}, "ok")
+    conn_ft.commit()
+    assert retrieve.build_passage_index(conn_ft, ["aging"], None) is not first
+
+
+def test_the_page_preserves_the_paragraphs_it_promises():
+    """`_window` cuts at paragraph breaks; HTML folds them unless told not to."""
+    page = (pathlib.Path(__file__).resolve().parent.parent
+            / "cora" / "static" / "review.html").read_text()
+    block = page[page.index(".abstract {") : page.index(".abstract {") + 700]
+    assert "white-space:pre-wrap" in block.replace(" ", "")
+
+
+def test_a_paper_that_left_the_corpus_gets_one_consistent_reason(conn_ft):
+    note = review._fulltext_note({})
+    assert "no longer in Cora's corpus" in note["note"]
+    assert "not fetched yet" not in note["note"]

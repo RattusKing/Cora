@@ -327,6 +327,10 @@ def _fulltext_note(doc: dict) -> dict:
     """Whether Cora holds this paper's body, and under what licence."""
     from . import pmc
 
+    if not doc:
+        # The paper has left the corpus. `quote_in_context` already says so; repeating
+        # "not fetched yet" here would have the same payload give two different reasons.
+        return {"held": False, "note": "this paper is no longer in Cora's corpus"}
     ft = doc.get("fulltext") or {}
     sections = doc.get("sections") or []
     if not sections:

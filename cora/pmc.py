@@ -233,11 +233,15 @@ def _needs_gap(parts: list[str]) -> bool:
     return False
 
 
-def _block_text(el: ET.Element) -> str:
+def _block_text(el: ET.Element, drop_panel_labels: bool = False) -> str:
     """The prose of one block, with dropped children left out entirely.
 
     `"".join(el.itertext())` would include every table cell and formula under this element.
     This walks instead, so what comes back is what a person would read aloud.
+
+    `drop_panel_labels` additionally removes a caption's panel markers. It is a flag
+    rather than a second walker because a second walker is how caption text came to miss
+    the exponent and citation-marker rules entirely.
     """
     parts: list[str] = []
     if el.text:
@@ -248,6 +252,10 @@ def _block_text(el: ET.Element) -> str:
             if child.tail:
                 parts.append(child.tail)   # the sentence continues; only the marker goes
             continue
+        if drop_panel_labels and _is_panel_label(child, tag):
+            if child.tail:
+                parts.append(child.tail)
+            continue
         if tag not in DROP and tag not in CAPTION_OF:
             # Inline children (italic, bold, sup) must join with nothing, or words break
             # apart. Block children must not: a caption's <title> run straight onto its
@@ -257,7 +265,7 @@ def _block_text(el: ET.Element) -> str:
                 parts.append(" ")
             if _is_exponent(child, tag, parts):
                 parts.append("^")
-            parts.append(_block_text(child))
+            parts.append(_block_text(child, drop_panel_labels))
             if tag in BLOCK:
                 parts.append(" ")    # and after it, for the text that follows the block
         if child.tail:
@@ -270,34 +278,18 @@ def _caption(el: ET.Element) -> str:
     cap = el.find("caption")
     if cap is None:
         return ""
-    return _clean(_strip_panel_labels(cap))
+    return _clean(_block_text(cap, drop_panel_labels=True))
 
 
-def _strip_panel_labels(cap: ET.Element) -> str:
-    """A caption's text without its panel markers.
+def _is_panel_label(el: ET.Element, tag: str) -> bool:
+    """A caption's panel marker: `<bold>a</bold>` before "Genomic organization...".
 
-    "a Genomic organization... b Phylogenetic tree..." are <bold>a</bold> in the XML.
-    Reading them off the markup rather than guessing from the letters means a caption
-    sentence that legitimately starts with "a" keeps it.
+    Read from the markup, not guessed from the letters, so a caption sentence that
+    legitimately begins with "a" keeps it.
     """
-    parts: list[str] = []
-    if cap.text:
-        parts.append(cap.text)
-    for child in cap:
-        tag = child.tag.split("}")[-1]
-        inner = "".join(child.itertext()).strip()
-        is_panel = tag in ("bold", "italic", "label") and re.fullmatch(r"[a-z][).]?", inner)
-        if not is_panel:
-            if tag in BLOCK and _needs_gap(parts):
-                parts.append(" ")
-            # Recurse, so a panel marker inside the caption's own <p> is found too.
-            parts.append(_block_text(child) if tag in DROP or tag in CAPTION_OF
-                         else _strip_panel_labels(child))
-            if tag in BLOCK:
-                parts.append(" ")
-        if child.tail:
-            parts.append(child.tail)
-    return "".join(parts)
+    if tag not in ("bold", "italic", "label"):
+        return False
+    return re.fullmatch(r"[a-z][).]?", "".join(el.itertext()).strip()) is not None
 
 
 def _captions_under(el: ET.Element) -> list[str]:
@@ -373,13 +365,13 @@ def parse_article(art: ET.Element) -> dict:
         first_loose_before_sec = False
         for child in body:
             tag = child.tag.split("}")[-1]
-            if not loose and not sections and tag != "sec":
-                first_loose_before_sec = True
             if tag == "sec":
                 _walk(child, [], sections, "other")
             elif tag in PROSE:
                 t = _clean(_block_text(child))
                 if t:
+                    if not loose and not sections:
+                        first_loose_before_sec = True   # real prose, before any section
                     loose.append(t)
                 loose.extend(_captions_under(child))
             elif tag in CAPTION_OF:
@@ -541,7 +533,8 @@ def fetch(conn, pmids: list[str], refresh: bool = False, progress=None) -> dict:
                     failed.add(one)
         seen = set()
         for art in articles:
-            pmid = art["pmid"] or by_pmcid.get(_pmcid(art["pmcid"]), "")
+            pmid = art["pmid"] if art["pmid"] in mapping else by_pmcid.get(
+                _pmcid(art["pmcid"]), "")
             if not pmid or pmid not in mapping:
                 continue
             seen.add(pmid)
