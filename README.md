@@ -67,7 +67,8 @@ health; Cora is not a tool for making anything more dangerous.
 | Topic packs | Done: five built-in topics (aging, regeneration, cancer resistance, low-oxygen tolerance, hibernation) plus custom topics. One PubMed query per (topic, species) pair; abstracts, cards, findings and convergence are all scoped to the topics you enable; `cora topics` picks them; a pre-topics database is migrated to `aging` without re-downloading anything |
 | Graph-lite convergence | Done: `cora graph build` turns every abstract into gate-verified **findings** (species × mechanism × tier × direction, verbatim quote, primary vs review); `cora graph converge` ranks mechanisms by independent lineages with a **permutation p-value**; cards carry computed convergence for the mechanisms their pattern names. First real run: broad mechanisms reach all five lineages but **none beats the null**, which is the honest answer for lexicon matches over abstracts |
 | Connector (MCP) | Done: `cora connect` exposes Cora as an MCP server, so the assistant you already pay for drafts the cards and Cora still decides what survives. 13 tools; runs on your machine against your own database. Every connector card is flagged until *you* record an independent verdict (`cora check`), because the drafting model cannot grade its own work. Retried submissions are counted separately so a rejected citation cannot flatter the fabrication rate. Design note: `docs/Cora-Connector.md` |
-| Tests | 184 passing on Python 3.10–3.13; no network, no credentials. GitHub Actions runs them on every pull request and every push to `main` |
+| Review page | Done: `/review` in the web UI and `cora review` in the terminal. Each quote is highlighted **inside its own abstract**, with the paper's type, retraction flags, age and what the gate deleted. The highlight is tied to the citation gate itself, so it marks exactly what Cora verified or nothing at all — never a guessed span. Verdicts recorded here are the user's own |
+| Tests | 217 passing on Python 3.10–3.13; no network, no credentials. GitHub Actions runs them on every pull request and every push to `main` |
 | One-command setup | `cora setup` picks topics on first run, then runs PubMed ingest, AnAge, graph build and a canary check, reports each step, and is safe to re-run. Re-run: about 1 second |
 | Real-data checks | November 2026, all five topics against live PubMed: **6,553 unique abstracts** over 34 topic/species pairs (aging 662, regeneration 3,593, hibernation 1,535, low-oxygen 558, cancer resistance 422; a paper two topics both find is stored once), **34,732 findings with 0 dropped by the gate**, canaries 96 of 96 known-bad caught and 20 of 20 known-good passed. A fresh **aging-only** install reproduces at 662 abstracts / 1,717 findings, 0 dropped, canaries 95 of 95 — and still **no mechanism beats the null** (lowest permutation p = 0.49). (Findings are per paper *and* species, so the same topic yields more of them inside a multi-topic corpus, where a paper can carry species links from another topic's panel; the aging-only figure is the reproducible one.) A fresh single-topic install takes about 3 minutes of PubMed fetching; a re-run about 1 second. Reviewing the new lexicons on those abstracts found and fixed two real bugs (below). AnAge 4,645 rows. Mock cards gate cleanly in every topic |
 | Lexicon review (the new topics) | Sampling real findings for all 19 new mechanism keys found two defects, both fixed: (1) a negation in **one clause** marked the whole sentence negative — "AMPK increased in adipose tissue, *but* not in liver" was recorded as a negative result for adipose tissue; tier and direction are now read from the clauses that name the mechanism, which cut mixed-sentence negatives from 45% to 27% of all negatives, the remainder being genuine; (2) a bare "nitrogen balance" pattern matched brain glutamine metabolism, not muscle sparing. The four new lexicons stay **beta** until they have been used |
@@ -136,17 +137,34 @@ matching, not meaning — cite one unrelated quote containing the word and the c
 The card is flagged `strong language … with no semantic check` when this applies, and the
 CLI path (`cora ask`) remains the one with a real second model judging the claim.
 
-**The independent check is yours.** A connector has no second model, and the drafting model
-cannot grade its own work — so every card is flagged `awaiting independent human check`
-until you read the sources and record a verdict:
+**The independent check is yours**, and there is a page for doing it. A connector has no
+second model, and the drafting model cannot grade its own work — so a card is flagged
+`awaiting independent human check` until you read the sources and judge it:
 
 ```bash
-cora check <card-id> yes equal --note "read the methods; n=6"
-#           supported: yes|partial|no   strength: weaker|equal|stronger
+cora serve        # then open http://127.0.0.1:8000/review
+cora review       # or in the terminal: what is waiting
+cora review <id>  # one card, every quote shown inside its own abstract
+cora check <id> yes equal --note "read the methods; n=6"
+#               supported: yes|partial|no   strength: weaker|equal|stronger
 ```
+
+The review page shows **each quote highlighted inside the abstract it came from**, so you
+can see what the sentence before and after it say. That is the failure the citation gate
+cannot catch: a quote can be word-perfect and still misleading. It also tells you, next to
+each paper, the things that change what a quote is worth — whether it is a review rather
+than a primary study, whether it has been retracted or corrected, how old it is, whether
+the quote was taken from the title — and what the gate deleted before you saw the card.
+
+Two questions, keyboard shortcuts `1`–`6`, `s` to skip, `Enter` to record.
 
 `stronger` means the pattern claims more than its sources do, and demotes the card.
 `export_card` warns while no verdict has been recorded.
+
+One card is never put in front of you: an `ungrounded` one, whose every citation the gate
+deleted. There are no quotes to read, so there is nothing to judge — asking anyway would
+invite a verdict on nothing. Cora refuses the verdict instead, and the card stays
+`ungrounded`, which already says more than any verdict could.
 
 Your assistant can also record the verdict for you, but Cora labels it as **relayed by the
 assistant** rather than typed by you — a verdict passed on by a model is still a model's
@@ -232,6 +250,8 @@ cora metrics                     # corpus, gate, pattern-check and user metrics
 cora checkin yes                 # weekly: did Cora tell you something you used?
 cora serve                       # web UI at http://127.0.0.1:8000
 cora connect                     # run as an MCP connector for your own assistant (no API key)
+cora review                      # cards waiting for your verdict
+cora review <id>                 # one card, every quote inside its own abstract
 cora check <id> yes equal        # YOUR independent verdict on a card: supported, strength
 cora evalset --n 150             # unlabeled verifier-gold candidates (hard negatives included)
 cora label                       # blind-label them; saves after every answer; resumable

@@ -76,11 +76,17 @@ only check was relayed. Every verdict is kept, so a later `cora check` at a term
 overrides without erasing.
 
 **The independent check cannot be the same model.** A connector has no second model to judge
-the pattern, and asking the drafting model to grade its own work is worth nothing. So every
+the pattern, and asking the drafting model to grade its own work is worth nothing. So a
 connector card is flagged `awaiting independent human check`, `export_card` warns while that
 flag stands, and `human_check` (or `cora check <id> <supported> <strength>`) records the
-person's verdict. A "no" or a "stronger" demotes the card. This is the smallest honest
-version of the review page sketched in conversation; the page itself is still to build.
+person's verdict. A "no" or a "stronger" demotes the card.
+
+One card never gets that flag: an `ungrounded` one, whose every citation the gate deleted.
+It has no quotes, so there is nothing for a reader to read, and a recorded `passed` on a
+card that cites nothing would be exactly the false assurance the check exists to prevent.
+`human_check` refuses it on all three paths, the review queue never offers it, and the
+export says no independent check is *possible* rather than falling silent. `ungrounded` is
+already the strongest thing that can be said about such a card.
 
 **A retry must not flatter the fabrication rate.** When the gate rejects a quote, the caller
 fixes it and resubmits — so counting every submission would make the rate *improve* the more
@@ -130,8 +136,41 @@ be forgotten.
   in chat. The stored card is the copy to trust, not the conversation.
 - **No autonomy.** The connector acts when called. The weekly re-check still needs no model
   and can run from cron; drafting overnight would still need a key.
-- **No review page yet.** `human_check` records a verdict; it does not yet *show* the quotes
-  in context with their links for the person to read. That is the next piece.
+- **The review page exists now** (`/review`, or `cora review` in a terminal): each quote is
+  highlighted inside its own abstract so the context is visible, with the paper's type,
+  flags and age beside it. See the note below on why the highlight is tied to the gate.
+
+## The review page
+
+The gate proves a quote's words are in the paper. It cannot tell whether they mean what the
+card implies, and a sentence lifted out of its paragraph can be word-perfect and still
+misleading - the first card built while testing this page claimed DNA repair underlies
+extreme lifespan, quoting a sentence whose *next* sentence said measurements "have not
+substantiated such a relationship". Only a reader sees that.
+
+So the page shows each quote **inside its own abstract**, plus what changes a quote's worth:
+review versus primary study, retraction and erratum flags, the paper's age, whether the
+quote came from the title, and what the gate deleted before the card was shown.
+
+**The highlight is tied to the gate, not to a second search.** The gate compares text that
+has been NFKC-normalised, punctuation-folded, whitespace-collapsed and casefolded, so a
+quote rarely appears literally in the stored abstract. `review.locate` maps the match back
+to real offsets, *verifies* the mapping, and refuses rather than guess: per-character
+normalisation cannot always reproduce NFKC over a whole string (combining marks compose
+across characters), and a wrong highlight would be worse than none - it would show the
+reader something Cora never checked. Where it cannot be placed, the whole abstract is shown
+with a note. Measured on the real 662-abstract corpus: 1,730 of 1,730 quotes highlighted
+exactly, none wrong.
+
+**The page builds no JavaScript out of values.** An HTML attribute is decoded *before* its
+body is parsed as JavaScript, so entity-escaping a quote inside `onclick="..."` protects
+nothing. The page carries no inline handler at all: one delegated click listener reads
+`data-` attributes, and a test fails the build if an `on*=` attribute reappears.
+
+**A card with nothing to judge is not offered.** Where one is reached by name
+(`/review?card=<id>`, or `cora review <id>`), the page names it *a claim Cora could not
+check*, says why, and shows no verdict buttons — rather than putting two questions under an
+empty evidence section.
 
 ## Standing rule
 

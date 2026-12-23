@@ -280,7 +280,14 @@ def submit_card(
     if used:
         flags.append(f"strong language ({', '.join(used)}) with no semantic check - "
                      "word-matching only; your verdict decides whether the sources carry it")
-    flags.append(AWAITING_HUMAN)
+    # A card whose every citation was deleted has nothing for a person to read, so it is
+    # not "awaiting" anything: asking for a verdict on zero quotes invites one, and a
+    # recorded `passed` on a card that cites nothing is exactly the kind of false assurance
+    # the check exists to prevent. `ungrounded` is already the strongest verdict available.
+    if status == "ungrounded":
+        flags.append("nothing survived the gate, so there is nothing for a person to check")
+    else:
+        flags.append(AWAITING_HUMAN)
 
     convergence = graph.card_convergence(conn, filtered.pattern, topic_keys=tks) if graph.findings_count(conn) else None
     card = Card(
@@ -364,8 +371,8 @@ def human_check(conn, card_id: str, supported: str, strength: str, note: str = "
         raise ConnectorError(f"supported must be one of {', '.join(HUMAN_SUPPORTED)}")
     if strength not in HUMAN_STRENGTH:
         raise ConnectorError(f"strength must be one of {', '.join(HUMAN_STRENGTH)}")
-    if via not in ("cli", "connector"):
-        raise ConnectorError("via must be 'cli' or 'connector'")
+    if via not in VIA:
+        raise ConnectorError(f"via must be one of {', '.join(VIA)}")
     passed = supported in ("yes", "partial") and strength != "stronger"
 
     # Read, change and write the card in one write transaction. Two clients - a desktop
@@ -377,13 +384,22 @@ def human_check(conn, card_id: str, supported: str, strength: str, note: str = "
         card = ledger.get(conn, card_id)
         if card is None:
             raise ConnectorError(f"no card {card_id}")
+        # Nothing to check: every citation was deleted, so there are no quotes to read and
+        # no verdict can mean anything. Refusing here covers all three paths (terminal,
+        # review page, connector) rather than only the one the reviewer happens to use.
+        if card.gate.n_passed == 0:
+            raise ConnectorError(
+                f"card {card_id} is ungrounded: {card.gate.n_failed} of {card.gate.n_items} "
+                "citations were deleted by the gate and none survived, so there is nothing "
+                "to read and no verdict to record. Resubmit the pattern with quotes that "
+                "are in the corpus.")
         db.log_human_check(conn, card_id, supported, strength, passed, note, via=via, commit=False)
         # The newest verdict replaces the previous one on the card: a card showing both
         # "supported=no" and "supported=yes" tells the reader nothing. Every verdict is
         # kept in `human_check`, so nothing is lost - `db.human_checks` has the history.
         card.flags = [f for f in card.flags
                       if f != AWAITING_HUMAN and not f.startswith("human check: ")]
-        how = "typed by you" if via == "cli" else "relayed by the assistant"
+        how = VIA_LABEL[via]
         card.flags.append(f"human check: supported={supported} strength={strength} ({how})")
         card.status = _status_after_check(card, supported, strength, passed)
         card.next_action = "desk_check" if card.status == "gated" else "none"
@@ -399,9 +415,12 @@ def human_check(conn, card_id: str, supported: str, strength: str, note: str = "
         "status": card.status,
         "note": ("this verdict is the person's, not the model's - it is what makes the card's "
                  "check independent" + ("" if via == "cli" else
+                 (". It is recorded as made in the review page rather than typed at a "
+                  "terminal, because that endpoint has no authentication and Cora cannot "
+                  "tell who entered it" if via == "web" else
                  ". It is recorded as relayed by you rather than typed by them, because a "
                  "verdict you pass on is still your assertion; `cora check` at a terminal "
-                 "records it as theirs")),
+                 "records it as theirs"))),
     }
 
 
@@ -410,7 +429,8 @@ def _status_after_check(card, supported: str, strength: str, passed: bool) -> st
 
     A verdict judges the PATTERN against its quotes. It can never overturn the citation
     gate: a card whose quotes were all deleted has nothing to support any verdict, so
-    `ungrounded` stands whatever anyone says about it.
+    `ungrounded` stands whatever anyone says about it. `human_check` refuses such a card
+    outright; this stays as the guard behind that, so no later caller can promote one.
     """
     if card.gate.n_passed == 0:
         return "ungrounded"
@@ -421,6 +441,16 @@ def _status_after_check(card, supported: str, strength: str, passed: bool) -> st
 
 HUMAN_SUPPORTED = ("yes", "partial", "no")
 HUMAN_STRENGTH = ("weaker", "equal", "stronger")
+
+# How a verdict reached Cora. These are not interchangeable and the difference is the
+# whole point of the check, so each is recorded as what it is:
+#   cli       - typed at a terminal by whoever has shell access
+#   web       - posted to the local review page, which has no authentication: any process
+#               on the machine could post one, including the assistant that wrote the card
+#   connector - relayed by that assistant through MCP, i.e. a model's assertion
+VIA = ("cli", "web", "connector")
+VIA_LABEL = {"cli": "typed by you", "web": "recorded in the review page",
+             "connector": "relayed by the assistant"}
 
 
 def record_feedback(conn, card_id: str, verdict: str, reason: str | None = None) -> dict:
@@ -446,11 +476,25 @@ def export_card(conn, card_id: str) -> dict:
     if AWAITING_HUMAN in card.flags:
         warnings.append("no independent check has been recorded for this card yet "
                         "(run human_check); it was written and submitted by the same model")
+    elif card.gate.n_passed == 0:
+        # Not "awaiting" a check - no check is possible. Without this the export of an
+        # ungrounded card would simply fall silent about the independent check.
+        warnings.append("no independent check is possible: every citation was deleted by the "
+                        "citation gate, so there was nothing for a person to read")
     else:
+        # Graded by the strongest path any verdict took. Rounding `web` up to `cli` would
+        # put the weaker provenance back out of sight in the one artifact that leaves Cora.
         checks = db.human_checks(conn, card_id)
-        if checks and all(c.get("via") == "connector" for c in checks):
-            warnings.append("the independent check was relayed by the assistant rather than "
-                            "typed by the person (`cora check` records it as theirs)")
+        paths = {c.get("via") for c in checks}
+        if checks and "cli" not in paths:
+            if paths == {"connector"}:
+                warnings.append("the independent check was relayed by the assistant rather than "
+                                "typed by the person (`cora check` records it as theirs)")
+            else:
+                warnings.append("the independent check was recorded through the local review "
+                                "page, which has no authentication, so Cora cannot tell who "
+                                "entered it (`cora check` at a terminal records it as the "
+                                "person's own)")
     return {"card_id": card_id, "status": card.status, "draft": export_draft(card, docs), "warnings": warnings}
 
 

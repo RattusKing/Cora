@@ -1,0 +1,395 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cora — review</title>
+<style>
+  :root {
+    --bg:#f7f6f2; --ink:#1d1d1b; --muted:#6b6a64; --line:#dcd9cf; --card:#ffffff;
+    --ok:#2f7a4f; --warn:#a8631f; --bad:#a83a2f; --accent:#1f4f8a;
+    --mark:#ffe9a8; --markline:#d9a521; --quiet:#8a8a82;
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink);
+         font:16px/1.55 ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  header { padding:14px 24px; border-bottom:1px solid var(--line); display:flex; gap:16px;
+           align-items:baseline; flex-wrap:wrap; position:sticky; top:0; background:var(--bg); z-index:5; }
+  header h1 { margin:0; font-size:19px; letter-spacing:.02em; }
+  header .sub { color:var(--muted); font-size:13px; }
+  header .spacer { flex:1; }
+  main { max-width:860px; margin:0 auto; padding:22px 24px 90px; }
+  a { color:var(--accent); }
+  button { font:inherit; padding:9px 14px; border:1px solid var(--line); border-radius:8px;
+           background:#fff; cursor:pointer; }
+  button:hover { border-color:var(--quiet); }
+  button.primary { background:var(--accent); color:#fff; border-color:var(--accent); font-weight:600; }
+  button.primary:disabled { opacity:.45; cursor:default; }
+  button.choice { text-align:left; padding:10px 13px; display:block; width:100%; margin:6px 0; }
+  button.choice[aria-pressed="true"] { border-color:var(--accent); background:#eef3fa; box-shadow:inset 0 0 0 1px var(--accent); }
+  button.choice b { display:inline-block; min-width:6.4em; padding-right:10px; }
+  button.choice .help { color:var(--muted); font-size:13.5px; }
+  kbd { color:var(--quiet); font-size:12px; border:1px solid var(--line); border-radius:4px;
+        padding:0 5px; background:#fafaf7; margin-left:6px; font-family:inherit; }
+  button.choice kbd { float:right; margin-left:0; }
+  @media (max-width:560px) {
+    button.choice b { display:block; min-width:0; padding-right:0; }
+    button.choice kbd { display:none; }   /* no keyboard on a phone */
+  }
+
+  .claim { background:var(--card); border:1px solid var(--line); border-left:4px solid var(--accent);
+           border-radius:10px; padding:16px 18px; margin-bottom:6px; }
+  .claim .label { font-size:12px; letter-spacing:.06em; text-transform:uppercase; color:var(--muted); }
+  .claim .text { font-size:20px; line-height:1.4; font-weight:600; margin-top:4px; }
+  .meta { color:var(--muted); font-size:13.5px; }
+
+  .banner { border-radius:8px; padding:11px 14px; margin:12px 0; font-size:14.5px; border:1px solid; }
+  .banner.info { background:#eef3fa; border-color:#c4d6ec; }
+  .banner.warn { background:#fdf4e7; border-color:#e8cfa6; color:#6d4310; }
+  .banner.bad  { background:#fbeceb; border-color:#edc3bf; color:#7d2b22; }
+  .banner.good { background:#ecf6f0; border-color:#bfe0cc; color:#1f5c3a; }
+
+  .paper { background:var(--card); border:1px solid var(--line); border-radius:10px;
+           padding:14px 16px; margin:14px 0; }
+  .paper h3 { margin:0 0 2px; font-size:15.5px; line-height:1.35; font-weight:600; }
+  .paper .cite { color:var(--muted); font-size:13px; margin-bottom:8px; }
+  .badge { display:inline-block; font-size:11.5px; padding:1px 7px; border-radius:999px;
+           border:1px solid var(--line); background:#fafaf7; color:var(--muted); margin-left:6px; }
+  .badge.review { background:#fdf4e7; border-color:#e8cfa6; color:#6d4310; }
+  .badge.retract { background:#fbeceb; border-color:#edc3bf; color:#7d2b22; }
+  .note { font-size:13.5px; margin:6px 0; }
+  .note.high { color:#7d2b22; } .note.medium { color:#6d4310; } .note.low { color:var(--muted); }
+
+  .abstract { font-size:15px; line-height:1.65; color:#55554f; background:#fcfcfa;
+              border:1px solid var(--line); border-radius:8px; padding:12px 14px; margin-top:8px; }
+  .abstract mark { background:var(--mark); color:var(--ink); font-weight:600;
+                   box-shadow:0 0 0 1px var(--markline) inset; border-radius:3px; padding:1px 2px; }
+  .unplaced { border-left:3px solid var(--warn); }
+
+  details { margin:12px 0; } details summary { cursor:pointer; color:var(--muted); font-size:14px; }
+  .dropped { font-size:13.5px; color:#7d2b22; margin:6px 0 0 14px; }
+
+  .q { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:14px 16px; margin:14px 0; }
+  .q .question { font-weight:600; margin-bottom:2px; }
+  textarea { width:100%; min-height:62px; padding:9px 11px; border:1px solid var(--line);
+             border-radius:8px; font:inherit; background:#fff; resize:vertical; }
+  .bar { position:sticky; bottom:0; background:var(--bg); border-top:1px solid var(--line);
+         padding:12px 0 14px; display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+  .bar .spacer { flex:1; }
+  .empty { text-align:center; color:var(--muted); padding:60px 20px; }
+  .err { color:var(--bad); font-size:14px; }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg:#17171a; --ink:#ececea; --muted:#a3a39c; --line:#33333a; --card:#1f1f23;
+      --mark:#5c4a12; --markline:#b08a1e; --quiet:#77776f; --accent:#7aa7e0;
+    }
+    :root:not([data-theme="light"]) button { background:#26262b; color:var(--ink); }
+    :root:not([data-theme="light"]) button.choice[aria-pressed="true"] { background:#223049; }
+    :root:not([data-theme="light"]) .abstract { background:#1b1b1f; color:#c9c9c3; }
+    :root:not([data-theme="light"]) textarea { background:#1b1b1f; color:var(--ink); }
+    :root:not([data-theme="light"]) kbd { background:#26262b; }
+    :root:not([data-theme="light"]) .badge { background:#26262b; }
+    :root:not([data-theme="light"]) .banner.info { background:#1c2838; border-color:#2f4466; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>Cora · review</h1>
+  <span class="sub" id="progress">loading…</span>
+  <span class="spacer"></span>
+  <span class="sub"><a href="/">← all cards</a></span>
+</header>
+<main id="main"><p class="meta">loading…</p></main>
+
+<script>
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+let QUEUE = [], CARD = null, PICK = {supported:null, strength:null}, BUSY = false, TOTAL = 0;
+// Cards that failed to load. Skipping one has to outlive a reload of the queue, or a card
+// Cora cannot render sits at the head of the list and is handed back on every refetch.
+const BROKEN = new Set();
+
+async function api(path, opts) {
+  const r = await fetch(path, Object.assign({headers:{'content-type':'application/json'}}, opts||{}));
+  const j = await r.json().catch(()=>({}));
+  if (!r.ok) throw new Error(j.detail || r.statusText);
+  return j;
+}
+
+async function load() {
+  try {
+    // ?card=<id> opens one card by name, in or out of the queue - `cora review` and the
+    // ledger both print ids, and pasting one in should work.
+    const want = new URLSearchParams(location.search).get('card');
+    const q = await api('/api/review/queue');
+    QUEUE = q.cards.filter(c => !BROKEN.has(c.id));
+    TOTAL = Math.max(0, q.n_waiting - BROKEN.size);
+    if (want) return show(want);
+    if (!QUEUE.length) return renderEmpty(q);
+    await show(QUEUE[0].id);
+  } catch (e) { $('#main').innerHTML = `<p class="err">${esc(e.message)}</p>`; }
+}
+
+function renderEmpty(q) {
+  $('#progress').textContent = 'nothing waiting';
+  $('#main').innerHTML = `<div class="empty">
+    <p><b>No cards are waiting for your verdict.</b></p>
+    ${BROKEN.size ? `<p class="err">${BROKEN.size} card(s) could not be loaded and were
+      skipped — they are still waiting, and <code>cora review &lt;id&gt;</code> will say why.</p>` : ''}
+    <p class="meta">Cards drafted through the connector appear here until you have read their
+    sources and judged them. Topics in scope: ${esc((q.topics||[]).join(', '))}.</p>
+    <p><a href="/">Back to all cards</a></p></div>`;
+}
+
+async function show(id) {
+  PICK = {supported:null, strength:null};
+  try {
+    CARD = await api('/api/review/' + id);
+  } catch (e) {
+    // One unreadable card must not take the whole queue offline: say so and offer the next.
+    CARD = null;
+    const rest = QUEUE.filter(c => c.id !== id);
+    $('#main').innerHTML = `<div class="banner bad"><b>This card could not be loaded.</b>
+        ${esc(e.message)}</div>
+      <div class="bar">${rest.length
+        ? `<button class="primary" data-act="drop" data-id="${esc(id)}">
+            Skip it and review the next (${rest.length} left)</button>`
+        : '<a href="/">Back to all cards</a>'}</div>`;
+    return;
+  }
+  const i = QUEUE.findIndex(c => c.id === id);
+  $('#progress').textContent = i < 0
+    ? (TOTAL ? `this card · ${TOTAL} waiting` : 'this card')   // opened by name, not from the queue
+    : progressText(i);
+  render();
+  window.scrollTo(0,0);
+}
+
+// The index counts within the loaded page, the total across the whole queue: pasted
+// together they read as "card 1 of 50 of 120 waiting", which is neither number.
+function progressText(i) {
+  if (TOTAL > QUEUE.length) return `card ${i+1} of ${TOTAL} waiting (${QUEUE.length} loaded)`;
+  return TOTAL === 1 ? '1 card waiting' : `card ${i+1} of ${TOTAL} waiting`;
+}
+
+function paperBlock(e) {
+  const ctx = e.context;
+  const badges = [
+    e.is_review ? '<span class="badge review">review, not a primary study</span>' : '',
+    (e.warnings||[]).some(w => /retract|correction|concern/i.test(w.text)) ? '<span class="badge retract">flagged</span>' : '',
+    ctx.found_in === 'title' ? '<span class="badge">quote is the title</span>' : '',
+  ].join('');
+  const warnings = (e.warnings||[]).map(w => `<div class="note ${esc(w.level)}">${w.level==='high'?'⚠ ':''}${esc(w.text)}</div>`).join('');
+  const body = ctx.highlighted
+    ? `${esc(ctx.before)}<mark>${esc(ctx.quote)}</mark>${esc(ctx.after)}`
+    : esc(ctx.after || ctx.quote);
+  // A title quote still needs its abstract to be judged against.
+  const extra = ctx.abstract
+    ? `<div class="meta" style="margin-top:8px">The abstract of the same paper:</div>
+       <div class="abstract">${esc(ctx.abstract)}</div>` : '';
+  return `<div class="paper">
+    <h3>${esc(e.title || '(no title)')}${badges}</h3>
+    <div class="cite">PMID <a href="${esc(e.url)}" target="_blank" rel="noopener">${esc(e.pmid)}</a>
+      · ${esc(e.year || '?')}${e.journal ? ' · ' + esc(e.journal) : ''}
+      · ${esc((e.species||[]).join(', '))}</div>
+    ${warnings}
+    ${ctx.note ? `<div class="note medium">${esc(ctx.note)}</div>` : ''}
+    <div class="abstract${ctx.highlighted ? '' : ' unplaced'}">${body}</div>
+    ${extra}
+  </div>`;
+}
+
+function questionBlock(q) {
+  const keys = q.key === 'supported' ? ['1','2','3'] : ['4','5','6'];
+  return `<div class="q">
+    <div class="question">${esc(q.question)}</div>
+    <div class="meta">${q.key === 'supported'
+      ? (CARD.evidence.length && CARD.evidence.every(e => e.context.highlighted)
+          ? 'Read the highlighted sentences in context above, not the claim.'
+          : 'Read the quotes above against their papers, not the claim. Some could not be marked in place.')
+      : 'A claim that says more than its sources fails the card.'}</div>
+    ${q.options.map((o,n) => `<button class="choice" data-k="${esc(q.key)}" data-v="${esc(o.value)}"
+        aria-pressed="false">
+        <kbd>${keys[n]}</kbd><b>${esc(o.label)}</b><span class="help">${esc(o.help)}</span></button>`).join('')}
+  </div>`;
+}
+
+function render() {
+  const c = CARD;
+  const sl = c.strong_language || {};
+  // The headline belongs only to the case it describes: a judged card carrying a strong
+  // word was being told, in bold above the verdict buttons, that nothing had checked it.
+  // A card with no surviving citation has no quotes for any of this to be about, so the
+  // strength note - which describes a word search over the quotes - is left off it.
+  const strongBanner = c.nothing_to_judge ? ''
+    : !sl.machine_checked
+    ? `<div class="banner warn"><b>No model checked this claim's strength.</b> ${esc(sl.note || '')}</div>`
+    : ((sl.words && sl.words.length)
+        ? `<div class="banner info"><b>This claim uses strong language.</b> ${esc(sl.note || '')}</div>` : '');
+  const dropped = (c.deleted_by_the_gate||[]).length
+    ? `<details><summary>${c.deleted_by_the_gate.length} citation(s) were deleted by the gate before you saw this</summary>
+       ${c.deleted_by_the_gate.map(f => `<div class="dropped">[${esc(f.reason)}] PMID ${esc(f.pmid)}:
+         “${esc((f.quote||'').slice(0,160))}”</div>`).join('')}
+       <div class="meta" style="margin:8px 0 0 14px">A card that needed corrections is not the same as one
+       that did not. This is counted in the fabrication rate.</div></details>` : '';
+  const prev = (c.previous_checks||[]).length
+    ? `<div class="banner info">Already recorded:
+        ${c.previous_checks.map(p => `${esc(p.created_at.slice(0,10))} — supported=${esc(p.supported)},
+          strength=${esc(p.strength)} (${esc({cli:'typed at a terminal', web:'recorded in this page', connector:'relayed by the assistant'}[p.via] || p.via)})`).join('; ')}.
+        A new verdict replaces it on the card; both are kept.</div>` : '';
+  const conv = (c.convergence||[]).slice(0,3).map(cv =>
+    `<div class="meta">${esc(cv.label)}: ${cv.n_species} species · ${cv.n_lineages} lineages
+     ${cv.p_perm != null ? '· p ' + Number(cv.p_perm).toFixed(2) : ''}
+     ${cv.n_negative ? '· ' + cv.n_negative + ' negative' : ''}</div>`).join('');
+
+  $('#main').innerHTML = `
+    <div class="claim">
+      <div class="label">${c.nothing_to_judge
+        ? 'A claim Cora could not check' : 'The claim you are judging'}</div>
+      <div class="text">${esc(c.pattern)}</div>
+      <div class="meta" style="margin-top:8px">${esc(c.evidence_band)} · status ${esc(c.status)}
+        · ${esc((c.topics||[]).join(', '))}
+        ${c.gate && c.gate.deleted ? `· <span class="note high">${c.gate.verified} of
+          ${c.gate.submitted} citations survived the gate</span>` : ''}</div>
+    </div>
+    ${c.nothing_to_judge
+      ? `<div class="banner bad"><b>There is nothing here for you to judge.</b>
+          Every citation on this card was deleted by the citation gate, so Cora has no quote
+          to put in front of you and there is no verdict to record. The card stays
+          <b>ungrounded</b>, which is already the strongest thing that can be said about it.
+          <span class="meta">Nothing you could answer here would change that, so the questions
+          are not shown.</span></div>`
+      : `<div class="banner info"><b>Cora checked that these words appear in these papers.</b>
+          It cannot tell whether they mean what the claim says — that is what you are deciding.</div>`}
+    ${strongBanner}${prev}
+    ${c.evidence.length ? `<h2 style="font-size:15px;color:var(--muted);text-transform:uppercase;letter-spacing:.06em;margin:22px 0 0">
+      The evidence, in its own context</h2>` : ''}
+    ${c.evidence.map(paperBlock).join('')}
+    ${dropped}
+    <div class="paper">
+      <div class="meta"><b>Strongest objection (written with the card):</b> ${esc(c.objection)}</div>
+      <div class="meta" style="margin-top:6px"><b>Suggested desk check:</b> ${esc(c.desk_check)}</div>
+      ${conv ? `<div class="meta" style="margin-top:6px"><b>Convergence Cora computed:</b></div>${conv}` : ''}
+    </div>
+    ${c.nothing_to_judge
+      ? `<div class="bar">
+          <button class="primary" data-act="next">${QUEUE.length > 1
+            ? 'On to the next card' : 'Back to all cards'}</button>
+          <span class="spacer"></span>
+          <span class="meta">Resubmitting the pattern with quotes that are in the corpus is
+          what fixes this.</span>
+        </div>`
+      : `<h2 style="font-size:15px;color:var(--muted);text-transform:uppercase;letter-spacing:.06em;margin:22px 0 0">
+      Your verdict</h2>
+    ${c.questions.map(questionBlock).join('')}
+    <div class="q">
+      <div class="question">Note (optional)</div>
+      <div class="meta">What you checked, or why you decided this. Kept with the card.</div>
+      <textarea id="note" placeholder="e.g. read the methods — n=6, and the effect is in males only"></textarea>
+    </div>
+    <div class="bar">
+      <button class="primary" id="save" disabled data-act="save">Record my verdict</button>
+      <button data-act="skip">Skip for now <kbd>s</kbd></button>
+      <span class="spacer"></span>
+      <span class="meta" id="hint">Answer the two questions below to record.</span>
+    </div>`}
+    <div class="err" id="err"></div>`;
+  syncButtons();
+}
+
+// One delegated listener in place of inline onclick handlers. An HTML attribute is decoded
+// before its body is parsed as JavaScript, so entity-escaping a quote inside onclick="…"
+// buys nothing: the only safe version is not to build code out of values at all.
+document.addEventListener('click', ev => {
+  const b = ev.target.closest('button');
+  if (!b) return;
+  if (b.classList.contains('choice')) return pick(b.dataset.k, b.dataset.v);
+  const act = b.dataset.act;
+  if (act === 'save') save();
+  else if (act === 'skip') skip();
+  else if (act === 'next') next();
+  else if (act === 'drop') {
+    BROKEN.add(b.dataset.id);
+    QUEUE = QUEUE.filter(c => c.id !== b.dataset.id);
+    TOTAL = Math.max(0, TOTAL - 1);
+    next();
+  }
+});
+
+function pick(k, v) {
+  if (!CARD || CARD.nothing_to_judge) return;   // no quotes to judge: nothing to answer
+  PICK[k] = PICK[k] === v ? null : v; syncButtons();
+}
+
+function syncButtons() {
+  document.querySelectorAll('button.choice').forEach(b =>
+    b.setAttribute('aria-pressed', String(PICK[b.dataset.k] === b.dataset.v)));
+  const ready = PICK.supported && PICK.strength;
+  const save = $('#save'); if (save) save.disabled = !ready || BUSY;
+  const hint = $('#hint');
+  if (hint) hint.textContent = ready
+    ? (PICK.strength === 'stronger' || PICK.supported === 'no'
+        ? 'This verdict will fail the card.' : 'This verdict keeps the card.')
+    : 'Answer the two questions below to record.';
+}
+
+async function save() {
+  if (!CARD || CARD.nothing_to_judge || !PICK.supported || !PICK.strength || BUSY) return;
+  BUSY = true; syncButtons(); $('#err').textContent = '';
+  try {
+    const res = await api('/api/review/' + CARD.id, {method:'POST', body: JSON.stringify({
+      supported: PICK.supported, strength: PICK.strength, note: ($('#note')||{}).value || ''})});
+    // Only a card the queue handed out was counted in TOTAL; one opened by name was not.
+    const wasQueued = QUEUE.some(c => c.id === CARD.id);
+    QUEUE = QUEUE.filter(c => c.id !== CARD.id);
+    if (wasQueued) TOTAL = Math.max(0, TOTAL - 1);
+    BUSY = false;
+    // The keydown handler outlives this render; without clearing the card, Enter would
+    // post the same verdict again - with #note gone, replacing the reviewer's reasoning
+    // with a blank one in the audit trail.
+    CARD = null; PICK = {supported:null, strength:null};
+    const kept = res.recorded.passed;
+    $('#progress').textContent = TOTAL ? `${TOTAL} still waiting` : 'nothing waiting';
+    $('#main').innerHTML = `<div class="banner ${kept ? 'good' : 'warn'}">
+        <b>Recorded.</b> The card is now <b>${esc(res.status)}</b>${kept ? '' : ' — it will not export clean'}.
+        Stored as recorded in this page: this endpoint has no sign-in, so Cora notes where the
+        verdict came from rather than vouching for who typed it.
+        <span class="meta">(<code>cora check ${esc(res.card_id)} …</code> at a terminal records
+        one as typed by you.)</span></div>
+      <div class="bar"><button class="primary" data-act="next">
+        ${TOTAL ? 'Next card (' + TOTAL + ' left)' : 'Done — back to the ledger'}</button></div>`;
+  } catch (e) { BUSY = false; syncButtons(); $('#err').textContent = e.message; }
+}
+
+function next() {
+  if (QUEUE.length) return show(QUEUE[0].id);
+  // The queue is one page of a longer list: finishing the page is not finishing the work,
+  // so fetch the next batch rather than dropping the reviewer back at the ledger.
+  if (TOTAL > 0) return load();
+  window.location.href = '/';
+}
+function skip() {
+  if (QUEUE.length < 2) {   // skipping the only card does not make the queue empty
+    $('#err').textContent = 'This is the only card waiting, so there is nothing to skip to.';
+    return;
+  }
+  const i = QUEUE.findIndex(c => c.id === CARD.id);
+  if (i < 0) return show(QUEUE[0].id);   // opened by name: there is nothing to rotate
+  QUEUE.push(QUEUE.splice(i,1)[0]);
+  show(QUEUE[0].id);
+}
+
+document.addEventListener('keydown', ev => {
+  if (ev.target.tagName === 'TEXTAREA' || ev.metaKey || ev.ctrlKey || !CARD) return;
+  const map = {'1':['supported','yes'],'2':['supported','partial'],'3':['supported','no'],
+               '4':['strength','weaker'],'5':['strength','equal'],'6':['strength','stronger']};
+  if (map[ev.key]) { pick(...map[ev.key]); ev.preventDefault(); }
+  else if (ev.key === 's') { skip(); ev.preventDefault(); }
+  else if (ev.key === 'Enter' && PICK.supported && PICK.strength) { save(); ev.preventDefault(); }
+});
+
+load();
+</script>
+</body>
+</html>

@@ -114,3 +114,90 @@ def test_metrics_corpus_follows_the_topic(client):
     assert scoped["corpus"]["docs_by_species"] == {}
     # behaviour metrics stay global
     assert scoped["gate"]["items"] == m["gate"]["items"]
+
+
+def _connector_card(client, db_file):
+    from cora import connect, db
+
+    c = db.connect(str(db_file))
+    out = connect.submit_card(
+        c, query="hyaluronan", pattern="Abstracts note hyaluronan alongside cancer resistance",
+        evidence=[{"pmid": "1000001", "quote": "Naked mole-rats (Heterocephalus glaber) show remarkable longevity relative to body size."}],
+        objection="Abstract-only.", desk_check="Open the paper.")
+    c.close()
+    return out
+
+
+def test_the_review_page_and_its_queue(client, db_file):
+    assert client.get("/review").status_code == 200
+    assert client.get("/api/review/queue").json()["n_waiting"] == 0  # CLI cards never queue
+
+    card = _connector_card(client, db_file)
+    q = client.get("/api/review/queue").json()
+    assert q["n_waiting"] == 1 and q["cards"][0]["id"] == card["id"]
+    assert client.get("/api/review/queue?topic=hibernation").json()["n_waiting"] == 0
+    assert client.get("/api/review/queue?topic=nope").status_code == 400
+
+
+def test_a_card_for_review_carries_its_context(client, db_file):
+    card = _connector_card(client, db_file)
+    d = client.get(f"/api/review/{card['id']}").json()
+    ctx = d["evidence"][0]["context"]
+    assert ctx["highlighted"] and ctx["found_in"] == "abstract"
+    assert ctx["before"] + ctx["quote"] + ctx["after"]  # the whole abstract is present
+    assert d["awaiting_check"] is True and len(d["questions"]) == 2
+    assert client.get("/api/review/nosuch").status_code == 404
+
+
+def test_a_verdict_from_the_page_is_recorded_as_coming_from_the_page(client, db_file):
+    """Not as `cli`. The endpoint has no authentication, so anything on the machine could
+    post one - including the assistant that drafted the card, which is exactly the entity
+    the provenance field exists to distinguish. Claiming "typed by the person" here would
+    be an assumption dressed as a check."""
+    from cora import db
+
+    card = _connector_card(client, db_file)
+    r = client.post(f"/api/review/{card['id']}", json={"supported": "no", "strength": "stronger",
+                                                        "note": "the next sentence contradicts it"})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["recorded"]["via"] == "web" and body["recorded"]["passed"] is False
+    assert body["status"] == "overclaim"
+
+    c = db.connect(str(db_file))
+    rows = db.human_checks(c, card["id"])
+    assert rows[0]["via"] == "web" and rows[0]["note"].startswith("the next sentence")
+    # the card says which path it came from, in words
+    from cora import ledger
+    assert any("recorded in the review page" in f for f in ledger.get(c, card["id"]).flags)
+    c.close()
+    assert client.get("/api/review/queue").json()["n_waiting"] == 0  # left the queue
+
+    bad = client.post(f"/api/review/{card['id']}", json={"supported": "maybe", "strength": "equal"})
+    assert bad.status_code == 400
+    assert client.post("/api/review/nosuch", json={"supported": "yes", "strength": "equal"}).status_code == 400
+
+
+def test_the_page_endpoints_refuse_a_card_with_nothing_to_judge(client, db_file):
+    """The HTTP path is unauthenticated, so the refusal has to live in the endpoint, not
+    only in the page that normally hides the buttons."""
+    from cora import connect, db
+
+    c = db.connect(str(db_file))
+    card = connect.submit_card(
+        c, query="fabricated", pattern="Hyaluronan proves naked mole-rats cannot develop cancer",
+        evidence=[{"pmid": "9999999", "quote": "A quote that is nowhere in the corpus at all."}],
+        objection="None.", desk_check="None.")
+    c.close()
+    assert card["status"] == "ungrounded"
+
+    assert client.get("/api/review/queue").json()["n_waiting"] == 0   # never offered
+    d = client.get(f"/api/review/{card['id']}").json()                # but readable by id
+    assert d["nothing_to_judge"] is True and d["evidence"] == []
+
+    r = client.post(f"/api/review/{card['id']}", json={"supported": "yes", "strength": "equal"})
+    assert r.status_code == 400 and "nothing to read" in r.json()["detail"]
+
+    c = db.connect(str(db_file))
+    assert db.human_checks(c, card["id"]) == []
+    c.close()
