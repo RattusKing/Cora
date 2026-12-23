@@ -58,6 +58,10 @@ CAPTION_OF = {"fig", "table-wrap", "boxed-text", "supplementary-material"}
 BLOCK = {"p", "title", "sec", "list", "list-item", "disp-quote", "statement", "def-list",
          "def-item", "term", "def", "caption", "abstract"}
 
+# Prose that is not a <p>: numbered protocol steps, block quotations, definition lists.
+# Dropping these loses real sentences a card may legitimately quote.
+PROSE = {"p", "list", "disp-quote", "statement", "def-list", "verse-group", "speech"}
+
 _WS = re.compile(r"[ \t\r\f\v]+")
 
 # Canonical section kinds. JATS `sec-type` is free text in practice ("materials|methods",
@@ -68,7 +72,9 @@ _KIND_PATTERNS = (
     ("other", r"supplement|availability|acknowledg|abbreviat|competing|author contribution|"
               r"ethics|consent|funding|conflict"),
     ("methods", r"method|material|procedure|experimental|protocol|statistical analys"),
-    ("results", r"^result|finding"),
+    # "2 Results", "3. Results", "IV. Results" are ordinary in publisher deposits that
+    # carry no sec-type. Still anchored, so "interpretation of results" stays discussion.
+    ("results", r"^[\s\d.)ivxlcm]*results?\b|^finding"),
     ("discussion", r"discussion|conclusion|interpretation|perspective|future direction"),
     ("introduction", r"introduction|background"),
 )
@@ -154,7 +160,13 @@ def _clean(text: str) -> str:
     # and, where five references were cited at once, "(; ; ; ; )". A bracket pair holding
     # nothing but separators held only markers, so it goes with them. One holding words or
     # digits - "(Table 2)", "(see Methods)" - is untouched.
-    out = _EMPTY_BRACKETS.sub("", out)
+    # Repeat until stable: references are sometimes bracketed twice, "([48, 59-61])", and
+    # one pass removes the inner pair and leaves the outer one adjacent but unexamined.
+    for _ in range(4):
+        stripped = _EMPTY_BRACKETS.sub("", out)
+        if stripped == out:
+            break
+        out = stripped
     return _WS.sub(" ", out).strip()
 
 
@@ -162,7 +174,7 @@ def _clean(text: str) -> str:
 # "[1-5]" becomes "[-]". Round brackets must NOT allow a dash - "(-)-epigallocatechin
 # gallate" is an enantiomer prefix, and eating it leaves "-epigallocatechin gallate",
 # text no one wrote, in a literature where that compound is everywhere.
-_EMPTY_BRACKETS = re.compile(r"\s*\[\s*[,;:\u2012-\u2015\s]*\]|\s*\(\s*[,;:\s]*\)")
+_EMPTY_BRACKETS = re.compile(r"\s*\[\s*[-,;:\u2012-\u2015\s]*\]|\s*\(\s*[,;:\s]*\)")
 
 
 def _is_ref_marker(el: ET.Element, tag: str) -> bool:
@@ -241,11 +253,12 @@ _PANEL = re.compile(r"(?:(?<=^)|(?<=[.!?] ))([a-z])\s+(?=[A-Z(])")
 def _captions_under(el: ET.Element) -> list[str]:
     """Every figure/table caption at any depth below this element, in document order."""
     out = []
-    for tag in CAPTION_OF:
-        for fig in el.iter(tag):
-            cap = _caption(fig)
-            if cap:
-                out.append(cap)
+    for node in el.iter():                     # document order, not set order
+        if node is el or node.tag.split("}")[-1] not in CAPTION_OF:
+            continue
+        cap = _caption(node)
+        if cap:
+            out.append(cap)
     return out
 
 
@@ -277,7 +290,7 @@ def _walk(sec: ET.Element, trail: list[str], out: list[dict], inherited: str) ->
         tag = child.tag.split("}")[-1]
         if tag == "sec":
             continue  # handled below, as its own record
-        if tag == "p":
+        if tag in PROSE:
             t = _clean(_block_text(child))
             if t:
                 blocks.append(t)
@@ -311,7 +324,7 @@ def parse_article(art: ET.Element) -> dict:
             tag = child.tag.split("}")[-1]
             if tag == "sec":
                 _walk(child, [], sections, "other")
-            elif tag == "p":
+            elif tag in PROSE:
                 t = _clean(_block_text(child))
                 if t:
                     loose.append(t)

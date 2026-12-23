@@ -8,7 +8,7 @@ from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 
-from . import config, db, generate, ledger, metrics, recheck, topics
+from . import config, connect, db, generate, ledger, metrics, recheck, topics
 from .card import export_draft, render_tight
 from .llm import get_llm
 
@@ -96,13 +96,17 @@ def create_app(db_path: str | None = None, recheck_runner=None) -> FastAPI:
         return {"topics": tks, **stats}
 
     @app.get("/api/paper/{pmid}")
-    def paper(pmid: str, kind: str | None = None):
-        """One paper's stored sections, for reading a quote in the context of the section."""
-        from . import connect
+    def paper(pmid: str, kind: str | None = None, query: str | None = None,
+              max_chars: int = connect.MAX_READ_CHARS):
+        """One paper's stored sections, for reading a quote in the context of the section.
 
+        The default budget is the maximum rather than `read_paper`'s conversational one:
+        nothing here is being put in a model's context, and the review page points a
+        reader at this endpoint for the whole section.
+        """
         c = conn()
         try:
-            out = connect.read_paper(c, pmid, kind=kind)
+            out = connect.read_paper(c, pmid, kind=kind, query=query, max_chars=max_chars)
         except connect.ConnectorError as e:
             # A missing paper is 404; a bad `kind` is the caller's mistake, and saying
             # "not found" about a paper that is present would be a lie about the corpus.

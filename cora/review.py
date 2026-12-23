@@ -161,17 +161,22 @@ def _window(text: str, start: int, end: int, margin: int = CONTEXT_CHARS) -> tup
     side of the quote - which is the entire point of showing context at all.
     """
     lo, hi = max(0, start - margin), min(len(text), end + margin)
+    # Search outward, not inward. The boundary wanted before the quote is the FIRST one
+    # at or after `start - margin` - the furthest back that still reads cleanly. Taking
+    # the nearest one instead collapses the window onto the quote: in a section with no
+    # paragraph break inside the margin it returned the sentence immediately before, or
+    # nothing at all, under a page that says it is showing the paragraphs around it.
     if lo:
-        brk = text.rfind("\n\n", lo, start)
+        brk = text.find("\n\n", lo, start)
         if brk == -1:
-            brk = text.rfind(". ", lo, start)
+            brk = text.find(". ", lo, start)
             lo = brk + 2 if brk != -1 else lo
         else:
             lo = brk + 2
     if hi < len(text):
-        brk = text.find("\n\n", end, hi)
+        brk = text.rfind("\n\n", end, hi)
         if brk == -1:
-            brk = text.find(". ", end, hi)
+            brk = text.rfind(". ", end, hi)
             hi = brk + 1 if brk != -1 else hi
         else:
             hi = brk

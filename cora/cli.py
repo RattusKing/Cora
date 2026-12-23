@@ -177,8 +177,10 @@ def _warn_about_stale_quotes(conn):
         if not pmids:
             continue
         docs = db.docs_by_pmid(conn, pmids)
+        # A paper that has left the corpus is a different problem with a different cause,
+        # and reporting it as "the text changed" sends the user looking in the wrong place.
         bad = [e for e in card.draft.evidence
-               if gate.find_in_doc(e.quote, docs.get(e.pmid, {})) is None]
+               if e.pmid in docs and gate.find_in_doc(e.quote, docs[e.pmid]) is None]
         if bad:
             stale.append((card.id, len(bad), len(card.draft.evidence)))
     if not stale:

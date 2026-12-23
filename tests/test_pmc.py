@@ -529,3 +529,107 @@ def test_a_deleted_full_text_quote_is_explained_in_words(conn_ft):
     said = " ".join(d["why"] for d in out["deleted_by_the_gate"])
     assert "quote_not_in_paper" not in said, "the caller got the raw slug"
     assert "appears nowhere in the paper" in said
+
+
+# --- the second review's findings ----------------------------------------------------
+
+def test_the_context_window_reaches_out_not_in():
+    """The window collapsed onto the quote, under a page claiming to show the paragraphs
+    around it.
+
+    Searching backwards from the quote finds the boundary NEAREST it, so in a section
+    with no paragraph break inside the margin the "context" was the sentence immediately
+    before - or, when the quote followed a sentence end, nothing at all. Measured: 0
+    characters of before-context where 1,200 were asked for.
+    """
+    body = ("Lead in sentence. " + "Filler sentence about methods. " * 100
+            + "THE QUOTE ITSELF IS HERE. " + "More filler afterwards here. " * 100
+            + "Trailing sentence.")
+    start = body.find("THE QUOTE")
+    end = start + len("THE QUOTE ITSELF IS HERE.")
+    lo, hi = review._window(body, start, end)
+    assert len(body[lo:start]) > review.CONTEXT_CHARS * 0.8, "before-context collapsed"
+    assert len(body[end:hi]) > review.CONTEXT_CHARS * 0.8, "after-context collapsed"
+    assert body[lo:hi] in body, "the window is not a verbatim slice"
+
+
+def test_a_short_section_is_shown_whole_without_overrunning():
+    body = "Short lead. THE QUOTE IS HERE. Short tail."
+    start = body.find("THE QUOTE")
+    lo, hi = review._window(body, start, start + len("THE QUOTE IS HERE."))
+    assert 0 <= lo <= start and hi <= len(body)
+
+
+def test_prose_that_is_not_a_paragraph_is_kept():
+    """A methods section written as numbered steps stored as its lead-in sentence only.
+
+    Worse than losing text: a caller quoting a real step was told "that exact text
+    appears nowhere in the paper" - a false statement about a paper whose body is held.
+    """
+    art = _article("""<sec sec-type="methods"><title>Methods</title>
+      <p>Cells were cultured.</p>
+      <list list-type="order">
+        <list-item><p>Step one: wash twice in PBS.</p></list-item>
+        <list-item><p>Step two: incubate for 30 min at 37 degrees.</p></list-item>
+      </list>
+      <disp-quote><p>Protocols followed the published method exactly.</p></disp-quote>
+      </sec>""")
+    text = pmc.parse_article(art)["sections"][0]["text"]
+    assert "Step one: wash twice in PBS." in text
+    assert "Step two: incubate for 30 min at 37 degrees." in text
+    assert "Protocols followed the published method exactly." in text
+
+
+def test_a_numbered_results_heading_is_still_results():
+    """Publishers deposit "2 Results" with no sec-type; it was filed as `other`, so
+    `read_paper(kind="results")` refused it and a real results quote was mis-stamped."""
+    for title in ("Results", "2 Results", "3. Results", "IV. Results", "Findings"):
+        assert pmc.section_kind("", title) == "results", title
+    # Still anchored: a discussion that mentions results is not the results section.
+    assert pmc.section_kind("", "Interpretation of results") == "discussion"
+    assert pmc.section_kind("", "Statistical analysis of results") == "methods"
+
+
+def test_captions_come_back_in_document_order_whatever_the_hash_seed():
+    """`_captions_under` iterated a set of tag names, so order varied per process.
+
+    The same paper could then store its blocks in a different order after `--refresh`,
+    and a quote spanning the join would verify in one process and be deleted as
+    fabricated in another.
+    """
+    art = _article("""<sec><title>Results</title><p>Growth slowed.
+      <table-wrap><caption><p>FIRST the table caption.</p></caption></table-wrap>
+      <fig><caption><p>SECOND the figure caption.</p></caption></fig></p></sec>""")
+    text = pmc.parse_article(art)["sections"][0]["text"]
+    assert text.index("FIRST") < text.index("SECOND")
+
+
+def test_a_leftover_ascii_range_dash_goes_with_its_brackets():
+    assert pmc._clean("used [-] in prior work.") == "used in prior work."
+    assert pmc._clean("(-)-EGCG stays.") == "(-)-EGCG stays."
+
+
+def test_doubly_bracketed_references_are_cleaned_in_full():
+    """Seen once on the real corpus: "([48, 59-61,72])" leaves "()" after one pass."""
+    art = _article("""<sec><title>Discussion</title><p>and olfactory structures
+      ([<xref ref-type="bibr" rid="r48">48</xref>,
+        <xref ref-type="bibr" rid="r59">59</xref>-<xref ref-type="bibr" rid="r61">61</xref>]).
+      Accordingly, the volume increased.</p></sec>""")
+    text = pmc.parse_article(art)["sections"][0]["text"]
+    assert "olfactory structures. Accordingly" in text
+    assert "()" not in text and "[]" not in text
+
+
+def test_a_paper_that_left_the_corpus_is_not_called_a_changed_quote(conn_ft, capsys):
+    """Two different problems with two different causes."""
+    from cora import cli, connect
+
+    connect.submit_card(conn_ft, query="housing",
+                        pattern="Housing density is reported in the methods",
+                        evidence=[{"pmid": "1000001", "quote": METHODS_QUOTE}],
+                        objection="One paper.", desk_check="Open the methods.")
+    conn_ft.execute("DELETE FROM fulltext_section WHERE pmid = '1000001'")
+    conn_ft.execute("DELETE FROM docs WHERE pmid = '1000001'")
+    conn_ft.commit()
+    cli._warn_about_stale_quotes(conn_ft)
+    assert "no longer match" not in capsys.readouterr().out
