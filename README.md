@@ -434,6 +434,19 @@ On a clean run it reports neuroprotection as strongly depleted in hibernators (0
 That is not biology: 37 of the 42 comparator papers behind it are about injuries such as stroke,
 or about a hibernation-like state induced to treat them.
 
+**The other four topics are beta, and two things about their tables mislead.** Each has been
+run once, cleanly, against live PubMed.
+
+- *Some rows are the topic itself.* "Cancer resistance" at 16× in the cancer-resistance topic,
+  "blastema" at 31× in regeneration and "hypoxia" in low-oxygen tolerance mostly say that the
+  search worked. The informative rows are the others: DNA repair (6.0×) and tumor suppressors
+  (4.7×) in cancer resistance, metabolic rate (22×) and ion-channel arrest (4.6×) in
+  low-oxygen tolerance.
+- *Their depletions are probably the comparator literature.* Unlike aging, these topics do show
+  significant ones: apoptosis at 0.28× in low-oxygen tolerance, inflammation at 0.33× in
+  regeneration. Rats and mice are where stroke, wounds and tumors are studied, which is what
+  produced the hibernation result above. Only that one has been traced paper by paper.
+
 What this still cannot settle: the comparator corpus is a sample of 400 per species, so a
 rate near 0.5% rests on a handful of papers and the report marks those ratios as coarse;
 the lexicon counts mentions, not measured effects; and the killifish in the panel is
