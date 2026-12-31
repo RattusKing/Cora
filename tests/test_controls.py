@@ -745,3 +745,106 @@ def test_re_sampling_one_topic_does_not_wipe_another_topics_sample(monkeypatch, 
     ingest_pair("regeneration", 900000)
     assert held("aging") == 100, "ingesting another topic wiped this topic's sample"
     assert held("regeneration") == 100
+
+
+# --- what a fifth review pass found ---------------------------------------------------
+
+def test_re_sampling_does_not_evict_a_comparative_panel_paper(monkeypatch, fresh):
+    """The topic-link delete was unguarded, so redrawing the mouse sample dropped the
+    `aging` row of a naked-mole-rat/mouse comparison - four of which exist in the real
+    corpus. The paper survived in `docs` but was invisible to every topic-scoped path."""
+    from cora import ingest
+
+    doc = {"pmid": "both1", "title": "t", "abstract": "a" * 80, "journal": "J",
+           "pub_year": 2020, "pub_types": [], "mesh": [], "doi": "", "entrez_date": "",
+           "flags": [], "retrieved_at": "", "snapshot_file": ""}
+    for sp in ("naked_mole_rat", "mouse"):
+        db.upsert_doc(fresh, dict(doc), sp, "aging")
+    fresh.commit()
+
+    monkeypatch.setattr(ingest, "esearch_all",
+                        lambda term, log=None: ([str(500000 + i) for i in range(50)], 50, 0))
+    monkeypatch.setattr(ingest, "fetch_docs", lambda pmids, tag, log=None: [
+        {**doc, "pmid": p} for p in pmids])
+    ingest.ingest_species(fresh, config.SPECIES["mouse"], topics.BUILTIN["aging"],
+                          sample=20, log=lambda *a: None)
+
+    assert "both1" in {d["pmid"] for d in db.get_docs(fresh, topic_keys=["aging"])}, \
+        "a comparative panel paper left the corpus when the comparator was redrawn"
+
+
+def test_a_failed_fetch_does_not_empty_the_previous_sample(monkeypatch, fresh):
+    """The delete used to run and commit before the efetch leg. Losing that leg to an
+    outage left the pair at zero papers while `ingest_state` still called it done, so
+    `setup` reported "already ingested" and never refilled it."""
+    from cora import ingest
+
+    _seed(fresh, panel_hits=0, control_hits=0, n_panel=0, n_ctl=30)
+    before = db.count_control_docs(fresh)
+    monkeypatch.setattr(ingest, "esearch_all",
+                        lambda term, log=None: ([str(600000 + i) for i in range(50)], 50, 0))
+
+    def boom(pmids, tag, log=None):
+        raise RuntimeError("NCBI outage")
+
+    monkeypatch.setattr(ingest, "fetch_docs", boom)
+    with pytest.raises(RuntimeError, match="outage"):
+        ingest.ingest_species(fresh, config.SPECIES["mouse"], topics.BUILTIN["aging"],
+                              sample=20, log=lambda *a: None)
+    assert db.count_control_docs(fresh) == before, "the old sample was destroyed"
+
+
+def test_the_report_names_only_comparators_that_contributed_papers(fresh):
+    """It named every declared comparator with any paper anywhere in the database, so a
+    comparison could be credited to an animal that contributed nothing to it."""
+    _seed(fresh, panel_hits=5, control_hits=5)  # mouse only, under aging
+    for i in range(5):  # rat papers, but under a different topic entirely
+        db.upsert_doc(fresh, {"pmid": f"r{i}", "title": "t", "abstract": "a" * 80,
+                              "journal": "J", "pub_year": 2020, "pub_types": [], "mesh": [],
+                              "doi": "", "entrez_date": "", "flags": [], "retrieved_at": "",
+                              "snapshot_file": ""}, "rat", "hibernation")
+    fresh.commit()
+    row = graph.enrichment(fresh, ["aging"])["rows"]["dna_repair"]
+    assert row["controls"] == ["mouse"], row["controls"]
+    assert "brown rat" not in row["control_names"]
+    assert "rat" in row["controls_declared"], "the declared list is still reported"
+
+
+def test_a_bounded_ratio_does_not_stack_two_markers(fresh):
+    """`~>=58.1x` - and the bounded rows are exactly the ones the README highlights."""
+    _seed(fresh, panel_hits=20, control_hits=0)
+    fresh.execute(
+        """INSERT OR IGNORE INTO findings (pmid, species_key, mechanism, hallmarks, tier,
+           direction, evidence_type, quote, extractor, created_at)
+           VALUES ('c0','mouse','senescence','[]','association','up','primary','q','lexicon-v1',?)""",
+        (db.now_iso(),),
+    )
+    fresh.commit()
+    text = graph.render_enrichment(graph.converge(fresh, topic_keys=["aging"]))
+    assert "~>=" not in text, [l for l in text.splitlines() if ">=" in l]
+    assert ">=" in text
+
+
+def test_a_card_stored_before_comparators_keeps_its_only_statistic(fresh):
+    """`Card.convergence` is persisted verbatim, so a card written before this change has
+    no `enrichment` key at all. Dropping the p_perm line unconditionally left those cards
+    with no statistical qualification whatsoever."""
+    from cora.card import render_tight
+    from cora import connect, ledger
+
+    _seed(fresh, panel_hits=25, control_hits=5)
+    fresh.execute("UPDATE docs SET abstract = ? WHERE pmid = 'p0'",
+                  ("Enhanced DNA repair capacity was observed in this species. " * 3,))
+    fresh.commit()
+    out = connect.submit_card(
+        fresh, query="dna repair", pattern="DNA repair recurs across the panel",
+        evidence=[{"pmid": "p0", "quote": "Enhanced DNA repair capacity was observed in this species."}],
+        objection="o", desk_check="d")
+    card = ledger.get(fresh, out["id"])
+    # Strip it back to what a pre-comparator card held.
+    old = [{k: v for k, v in cv.items()
+            if k not in ("enrichment", "enrichment_unavailable", "panel_species")}
+           for cv in card.convergence]
+    card.convergence = [{**cv, "p_perm": 0.42} for cv in old]
+    line = next((l for l in render_tight(card, {}).splitlines() if "conv p" in l), "")
+    assert "p_perm 0.42" in line and "predates" in line, render_tight(card, {})

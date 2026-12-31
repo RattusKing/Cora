@@ -312,26 +312,40 @@ def ingest_species(
                  else f"all {sampled_from} matching")
         log(f"[{tag}] sampling {sample} at random from {scope} PMIDs (seed {seed})")
     log(f"[{tag}] {len(pmids)} PMIDs for: {term}")
-    if sample is not None:
+    # Fetched BEFORE anything is removed. Deleting first and then losing the efetch leg to
+    # an NCBI outage left the pair with zero papers, and since the exception propagates
+    # before `record_ingest`, `setup` would report the pair already ingested and never
+    # refill it - enrichment then measuring against a silently shrunken comparator corpus.
+    docs = (fetch_fn or fetch_docs)(pmids, tag, log=log) if pmids else []
+    for d in docs:
+        db.upsert_doc(conn, d, species.key, topic_key=topic.key)
+    conn.commit()
+    if sample is not None and docs:
         # Re-sampling REPLACES the previous sample. `recheck` sends the user here precisely
         # to stop a comparator corpus growing without bound, but an upsert-only ingest left
         # both draws in place: the seeded sample indexes into the id list, so a universe
         # that gained a single PMID yields a nearly disjoint 400 and the comparator side
         # quietly doubles, moving every rate in the published table.
+        #
         # Scoped to THIS (topic, species) pair, not to the species: mouse is a comparator
         # in four topics and rat in all five, each with a different query and therefore a
         # disjoint sample, so a species-wide delete wiped the previous topic's sample while
         # `record_ingest` still marked that pair done, leaving it silently empty.
-        keep = set(pmids)
+        keep = {d["pmid"] for d in docs}
         gone = [r["pmid"] for r in conn.execute(
             """SELECT s.pmid FROM doc_species s JOIN doc_topic t ON t.pmid = s.pmid
                WHERE s.species_key = ? AND t.topic_key = ?""",
             (species.key, topic.key)).fetchall() if r["pmid"] not in keep]
         if gone:
             marks = ",".join("?" * len(gone))
-            # The pair's own links go first; a paper another pair still claims stays.
-            conn.execute(f"DELETE FROM doc_topic WHERE topic_key = ? AND pmid IN ({marks})",
-                         [topic.key] + gone)
+            # Every delete is guarded by "nobody else still claims this". The topic link
+            # especially: four aging papers are naked-mole-rat/mouse comparisons, and
+            # dropping their `aging` row for the mouse redraw would take a genuine PANEL
+            # paper out of every topic-scoped path while leaving it in `docs`.
+            conn.execute(
+                f"""DELETE FROM doc_topic WHERE topic_key = ? AND pmid IN ({marks})
+                    AND pmid NOT IN (SELECT pmid FROM doc_species WHERE species_key != ?)""",
+                [topic.key] + gone + [species.key])
             conn.execute(
                 f"""DELETE FROM doc_species WHERE species_key = ? AND pmid IN ({marks})
                     AND pmid NOT IN (SELECT pmid FROM doc_topic)""",
@@ -342,10 +356,6 @@ def ingest_species(
                     "AND pmid NOT IN (SELECT pmid FROM doc_species)", gone)
             conn.commit()
             log(f"[{tag}] replaced the previous sample: {len(gone)} papers dropped")
-    docs = (fetch_fn or fetch_docs)(pmids, tag, log=log) if pmids else []
-    for d in docs:
-        db.upsert_doc(conn, d, species.key, topic_key=topic.key)
-    conn.commit()
     db.record_ingest(conn, topic.key, species.key, term, len(pmids), len(docs))
     return {
         "topic": topic.key, "species": species.key, "query": term, "pmids": pmids,

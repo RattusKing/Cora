@@ -168,7 +168,10 @@ async function loadRecheck() {
 
 async function loadConvergence() {
   const r = await api('/api/graph/converge?min_lineages=' + $('#minLin').value);
-  $('#converge').textContent = r.text;
+  // The enrichment table first: the breadth table it precedes ends with "Read the
+  // enrichment table above it", and without this the page told the reader to read a
+  // table that was not on it - the headline statistic was missing from the web UI.
+  $('#converge').textContent = (r.enrichment_text ? r.enrichment_text + '\n\n' : '') + r.text;
 }
 
 async function runRecheck() {

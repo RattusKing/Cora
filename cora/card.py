@@ -205,6 +205,13 @@ def render_tight(card: Card, docs_by_pmid: dict[str, dict]) -> str:
         lines.append(f"  conv    {cv['label']}: {cv['n_species']} species · {cv['n_lineages']} lineages ({', '.join(cv['lineages'])}){neg}")
         # The enrichment, not the permutation p: on a saturated panel p_perm sits near 0.5
         # for every mechanism, and printing it beside a claim reads as a tested null.
+        if "enrichment" not in cv:
+            # A card stored before comparators existed. Its p_perm is the only statistic it
+            # has, and dropping that line unconditionally left it with none at all.
+            if cv.get("p_perm") is not None:
+                lines.append(f"  conv p   p_perm {cv['p_perm']:.2f} (breadth only; this card "
+                             f"predates the comparator panels)")
+            continue
         e = cv.get("enrichment")
         if e:
             names = ", ".join(e.get("control_names") or e.get("controls") or [])

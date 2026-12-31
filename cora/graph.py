@@ -503,10 +503,19 @@ def enrichment(
             hits[m]["control"].add(f["pmid"])
             ctl_species[m].add(f["species_key"])
 
-    marks = ",".join("?" * len(ctl)) if ctl else ""
-    contributing = {r["species_key"] for r in conn.execute(
-        f"SELECT DISTINCT species_key FROM doc_species WHERE species_key IN ({marks or 'NULL'})",
-        sorted(ctl))} if ctl else set()
+    # Derived from the comparator papers actually IN this comparison, not from a
+    # database-wide lookup: mouse papers ingested only under another topic would otherwise
+    # put "house mouse" in a header for a comparison it contributed nothing to.
+    contributing: set[str] = set()
+    if ctl and sides["control"]:
+        in_scope = sorted(sides["control"])
+        for chunk in (in_scope[i:i + 400] for i in range(0, len(in_scope), 400)):
+            marks = ",".join("?" * len(chunk))
+            cmarks = ",".join("?" * len(ctl))
+            contributing |= {r["species_key"] for r in conn.execute(
+                f"""SELECT DISTINCT species_key FROM doc_species
+                    WHERE pmid IN ({marks}) AND species_key IN ({cmarks})""",
+                list(chunk) + sorted(ctl))}
     raw: dict[str, float] = {}
     rows: dict[str, dict] = {}
     for m in vocab:
@@ -817,9 +826,14 @@ def render_enrichment(rows: list[dict], width: int = 96) -> str:
         # Both, not either: a single-species mechanism that also failed the correction is
         # the row most in need of each warning, and picking one dropped the other.
         flag = ("" if e["q"] < 0.05 else "  n.s.") + ("  one species only" if n_sp == 1 else "")
-        shown = f"{e['enrichment']:.2f}x" if e["bound"] != "at least" else f">={e['enrichment']:.1f}x"
-        if e.get("imprecise"):
-            shown = "~" + shown
+        # One marker, not two stacked: a lower bound IS the coarser statement, and
+        # ">=58.1x" already tells the reader not to read the digits closely.
+        if e["bound"] == "at least":
+            shown = f">={e['enrichment']:.1f}x"
+        elif e.get("imprecise"):
+            shown = f"~{e['enrichment']:.1f}x"
+        else:
+            shown = f"{e['enrichment']:.2f}x"
         return (f"{r['mechanism']:<22}{e['panel_rate']:>8.1f}{e['control_rate']:>7.1f}"
                 f"{shown:>9}{e['q']:>8.3f}{n_sp:>7}/{r.get('panel_species') or n_sp:<2}"
                 f"{r['n_lineages']:>4}{flag}")
