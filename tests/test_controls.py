@@ -1514,18 +1514,30 @@ def _held(conn, species="naked_mole_rat", topic="aging"):
     return _col(conn, "SELECT pmid FROM doc_pair WHERE topic_key = ? AND species_key = ?", topic, species)
 
 
-@pytest.mark.parametrize("found, kept", [
-    (9999, ["old"]),   # PubMed's cap: "old" may well still match, so nothing is released
-    (50, []), (0, []),  # a complete answer, including a real zero
-])
-def test_changed_terms_release_papers_only_on_a_complete_answer(fresh, found, kept):
+@pytest.mark.parametrize("whole, kept", [(["old"], ["old"]), ([], [])])
+def test_a_capped_search_asks_for_the_whole_list_before_releasing(monkeypatch, fresh, whole, kept):
+    """The newest 9,999 cannot say whether an older stored paper still matches."""
+    from cora import ingest
+
+    newest = [f"n{i}" for i in range(ingest.ESEARCH_CAP)]
+    monkeypatch.setattr(ingest, "esearch", lambda term, retmax=0: newest)
+    monkeypatch.setattr(ingest, "esearch_all", lambda term, log=None: (newest + whole, 20000, 0))
+    _paper(fresh, "old", "naked_mole_rat"); fresh.commit()
+    ingest.ingest_species(fresh, config.SPECIES["naked_mole_rat"], topics.BUILTIN["aging"],
+                          fetch_fn=_fetch, log=lambda *a: None)
+    held = _held(fresh)
+    assert [x for x in held if x == "old"] == kept and len(held) == len(newest) + len(kept)
+
+
+@pytest.mark.parametrize("found, fetch", [([], None), (["n1"], lambda *a, **k: [])])
+def test_changed_terms_release_papers_even_when_nothing_new_is_stored(fresh, found, fetch):
+    """Otherwise the new terms are recorded and nothing ever notices the old papers again."""
     from cora import ingest
 
     _paper(fresh, "old", "naked_mole_rat"); fresh.commit()
     ingest.ingest_species(fresh, config.SPECIES["naked_mole_rat"], topics.BUILTIN["aging"],
-                          search_fn=lambda q: [f"n{i}" for i in range(found)], fetch_fn=_fetch,
-                          log=lambda *a: None)
-    assert [x for x in _held(fresh) if x == "old"] == kept
+                          search_fn=lambda q: found, fetch_fn=fetch or _fetch, log=lambda *a: None)
+    assert _held(fresh) == []
 
 
 def test_a_recheck_does_not_hide_that_the_terms_changed(fresh):
@@ -1649,4 +1661,117 @@ def test_changed_terms_are_refetched_by_setup_and_named_by_the_recheck(monkeypat
     report = recheck.run(fresh, species_keys=["naked_mole_rat", "hydra"], topic_keys=["aging"],
                          search_fn=lambda q: ["a"], fetch_fn=lambda *a, **k: [], log=lambda *a: None)
     text = recheck.render_report(report, {})
-    assert "! aging/hydra: its search terms changed" in text and "aging/naked_mole_rat: its search" not in text
+    assert "! aging: search terms changed since hydra was last" in text
+
+
+def test_a_count_without_its_ids_is_an_error_not_an_empty_result(monkeypatch):
+    """Read as nothing found, it released every paper the pair had."""
+    from cora import ingest
+
+    monkeypatch.setattr(config, "EUTILS_SLEEP", 0)
+    for ids in ("", ', "idlist": []', ', "idlist": ["1", "2"]'):
+        reply = '{"esearchresult": {"count": "300"%s}}' % ids
+        monkeypatch.setattr(ingest, "_get", lambda *a, **k: reply.encode())
+        with pytest.raises(RuntimeError, match="300 papers but listed only"):
+            ingest.esearch("x")
+    monkeypatch.setattr(ingest, "_get", lambda *a, **k: b'{"esearchresult": {"count": "0", "idlist": []}}')
+    assert ingest.esearch("x") == []
+
+
+def test_stored_but_unread_comparators_are_not_called_missing(fresh):
+    _seed(fresh, panel_hits=20, control_hits=5)  # mouse only, all read
+    _paper(fresh, "r1", "rat"); _paper(fresh, "f1", "fruit_fly"); fresh.commit()
+    text = graph.render_enrichment_by_topic(fresh, ["aging"])
+    assert "INCOMPLETE" not in text and "2 comparator papers stored but not read yet" in text
+
+
+def test_a_paper_counted_in_the_rate_is_not_listed_as_left_out(fresh):
+    both = "DNA repair capacity did not differ between the groups. " + REPAIR
+    for i in range(10):
+        _paper(fresh, f"p{i}", "naked_mole_rat", text=both if i < 4 else
+               "DNA repair capacity did not differ between the groups. " * 3)
+        _paper(fresh, f"c{i}", "mouse", text=REPAIR)
+    fresh.commit(); _build(fresh)
+    row = graph.enrichment(fresh, ["aging"])["rows"]["dna_repair"]
+    assert (row["panel_papers_with"], row["null_results"]["panel"]) == (4, 6)
+
+
+def test_a_failed_flag_check_does_not_lose_the_report(monkeypatch, tmp_path, fresh):
+    from cora import recheck
+
+    monkeypatch.setattr(config, "MANIFEST_PATH", tmp_path / "manifest.json")
+
+    def broken(*a, **k):
+        raise RuntimeError("PubMed returned 3 of 40")
+    monkeypatch.setattr(recheck, "source_flags", broken)
+    report = recheck.run(fresh, species_keys=["hydra"], topic_keys=["aging"], search_fn=lambda q: ["a"],
+                         fetch_fn=_fetch, log=lambda *a: None)
+    text = recheck.render_report(recheck.last_report(fresh), {})
+    assert report.n_new == 1 and "NOT checked this time: PubMed returned 3 of 40" in text
+
+
+def test_changed_terms_name_the_comparators_too(monkeypatch, tmp_path, fresh):
+    """Re-fetching only the panel would compare two different searches."""
+    from cora import ingest, recheck
+
+    monkeypatch.setattr(config, "MANIFEST_PATH", tmp_path / "manifest.json")
+    ingest.ingest_all(fresh, search_fn=lambda q: [str(len(q))], fetch_fn=_fetch, log=lambda *a: None,
+                      pairs=[("aging", "hydra"), ("aging", "mouse")])
+    _build(fresh)
+    assert "MIXED SEARCHES" not in graph.render_enrichment_by_topic(fresh, ["aging"])
+    fresh.execute("UPDATE ingest_state SET query = 'old terms' WHERE species_key = 'mouse'"); fresh.commit()
+    report = recheck.run(fresh, species_keys=["hydra"], topic_keys=["aging"], search_fn=lambda q: [],
+                         fetch_fn=_fetch, log=lambda *a: None)
+    assert "--topic aging --species mouse`" in recheck.render_report(report, {})
+    assert "MIXED SEARCHES: mouse" in graph.render_enrichment_by_topic(fresh, ["aging"])
+
+
+def test_an_outage_stops_the_fetch_but_one_bad_pair_does_not(monkeypatch, tmp_path, fresh):
+    from cora import ingest
+
+    monkeypatch.setattr(config, "MANIFEST_PATH", tmp_path / "manifest.json")
+    pairs = topics.pairs(["aging"], None, fresh, controls=False)[:5]
+    for error, tried in ((ingest.PubMedUnreachable("offline"), 2), (RuntimeError("bad query"), 5)):
+        calls = []
+
+        def search(term):
+            calls.append(term)
+            raise error
+        with pytest.raises(ingest.IngestIncomplete, match="5 of 5") as e:
+            ingest.ingest_all(fresh, search_fn=search, fetch_fn=_fetch, log=lambda *a: None, pairs=pairs)
+        assert len(calls) == tried and str(e.value).count("not attempted") == 5 - tried
+
+
+def test_only_an_outage_counts_as_unreachable(monkeypatch):
+    import urllib.error
+
+    from cora import ingest
+
+    monkeypatch.setattr(ingest.time, "sleep", lambda s: None)
+    for error, outage in ((OSError("no route"), True), (urllib.error.HTTPError("u", 503, "down", {}, None), True),
+                          (urllib.error.HTTPError("u", 400, "bad", {}, None), False)):
+        def fail(*a, **k):
+            raise error
+        monkeypatch.setattr(ingest.urllib.request, "urlopen", fail)
+        with pytest.raises(RuntimeError) as e:
+            ingest._get("https://example.org")
+        assert isinstance(e.value, ingest.PubMedUnreachable) is outage
+
+
+def test_setup_refetches_a_pair_whose_terms_changed(monkeypatch, tmp_path, fresh):
+    from cora import ingest
+    from cora.setup import run
+
+    monkeypatch.setattr(config, "MANIFEST_PATH", tmp_path / "manifest.json")
+    asked = []
+
+    def search(term):
+        asked.append(term)
+        return ["a"]
+    go = dict(topic_keys=["aging"], species_keys=["hydra", "mouse"], skip={"anage", "graph"},
+              search_fn=search, fetch_fn=_fetch, log=lambda *a: None)
+    run(fresh, **go); run(fresh, **go)
+    assert len(asked) == 2, "a second run has nothing to do"
+    fresh.execute("UPDATE ingest_state SET query = 'old terms' WHERE species_key = 'mouse'"); fresh.commit()
+    run(fresh, **go)
+    assert asked[2:] == [ingest.build_query(config.SPECIES["mouse"], topics.BUILTIN["aging"])]

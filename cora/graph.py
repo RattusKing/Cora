@@ -480,6 +480,7 @@ def enrichment(
     Returns {} when the topics have no comparators or no comparator papers are stored:
     an enrichment number without a comparison is not a weaker number, it is not a number.
     """
+    from . import ingest
     from . import topics as topics_mod
 
     tks = topics_mod.resolve(topic_keys, conn)
@@ -604,6 +605,14 @@ def enrichment(
                 f"""SELECT DISTINCT species_key FROM doc_species
                     WHERE pmid IN ({marks}) AND species_key IN ({cmarks})""",
                 list(chunk) + sorted(ctl))}
+    # Never fetched, as opposed to stored and waiting to be read, which `unread` covers.
+    recorded = db.ingested_pairs(conn)
+    fetched = recorded | {(r["topic_key"], r["species_key"]) for r in conn.execute(
+        "SELECT DISTINCT topic_key, species_key FROM doc_pair")}
+    missing = sorted(sp for sp in ctl if (tks[0], sp) not in fetched)
+    # Editing a topic clears its record, so only a recorded query can be called out of date here.
+    stale = sorted(sk for _, sk in ingest.changed_terms(
+        conn, [p for p in topics_mod.pairs(tks, None, conn) if p in recorded]))
     raw: dict[str, float] = {}
     rows: dict[str, dict] = {}
     for m in vocab:
@@ -663,10 +672,11 @@ def enrichment(
             "n_lineages": len({_lineage(sp, rank) for sp in panel_support[m]}),
             "panel_species": len(panel),
             "unread": unread,
-            "null_results": {side: len(p) for side, p in nulls[m].items()},
+            "null_results": {side: len(p - hits[m][side]) for side, p in nulls[m].items()},
             "support_note": ("one species only" if len(panel_support[m]) == 1 else
                              "reviews only, no primary study" if a_ and not panel_support[m] else ""),
-            "missing_controls": sorted(ctl - contributing),
+            "missing_controls": missing,
+            "stale_terms": stale,
             "narrowed_out": narrowed,
             "topic": tks[0],
         }
@@ -1001,6 +1011,10 @@ def _enrichment_table(es: list[dict], width: int = 96) -> str:
     if es[0]["missing_controls"]:
         out.append(f"INCOMPLETE: no papers from {', '.join(es[0]['missing_controls'])}. Run `cora ingest "
                    f"--topic {es[0]['topic']} --species {' '.join(es[0]['missing_controls'])}`, then `cora graph build`")
+    if es[0]["stale_terms"]:
+        out.append(f"MIXED SEARCHES: {', '.join(es[0]['stale_terms'])} fetched with older search terms. Run "
+                   f"`cora ingest --topic {es[0]['topic']} --species {' '.join(es[0]['stale_terms'])}`, "
+                   "then `cora graph build`")
     if es[0]["narrowed_out"]:
         out.append(f"left out of the rates: {', '.join(es[0]['narrowed_out'])}, whose search is narrower "
                    "than the comparators'")

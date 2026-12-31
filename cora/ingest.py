@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import random
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -28,6 +29,10 @@ BATCH = 200
 FLAG_REF_TYPES = ("RetractionIn", "ErratumIn", "ExpressionOfConcernIn", "RetractionOf")
 
 
+class PubMedUnreachable(RuntimeError):
+    """The network or PubMed itself is down, so the next request will fail too."""
+
+
 def _get(url: str, retries: int = 4, timeout: int = 60) -> bytes:
     last: Exception | None = None
     for attempt in range(retries):
@@ -37,7 +42,9 @@ def _get(url: str, retries: int = 4, timeout: int = 60) -> bytes:
         except Exception as e:  # network hiccups, 429s, 5xx
             last = e
             time.sleep(1.5 * (attempt + 1))
-    raise RuntimeError(f"E-utilities request failed after {retries} attempts: {last}")
+    refused = isinstance(last, urllib.error.HTTPError) and last.code < 500 and last.code != 429
+    raise (RuntimeError if refused else PubMedUnreachable)(
+        f"E-utilities request failed after {retries} attempts: {last}")
 
 
 def _params(extra: dict) -> str:
@@ -92,7 +99,12 @@ def _esearch_once(term: str, retmax: int, lo: int | None = None,
         # message ends up in logs and in the browser.
         why = reply.get("error") if isinstance(reply, dict) else None
         raise RuntimeError(f"PubMed gave no result count: {str(why or 'no reason given')[:200]}") from None
-    return count, list(res.get("idlist", []))
+    ids = list(res.get("idlist") or [])
+    expected = min(count, retmax, ESEARCH_CAP)
+    if (expected and not ids) or expected - len(ids) > max(20, expected // 200):
+        # Papers missing from this list are released as no longer matching.
+        raise RuntimeError(f"PubMed reported {count} papers but listed only {len(ids)}; try again")
+    return count, ids
 
 
 def esearch(term: str, retmax: int = 10000) -> list[str]:
@@ -283,6 +295,19 @@ def _snapshot_tag(topic_key: str, species_key: str) -> str:
 
 # --- full ingest ------------------------------------------------------------
 
+def terms_changed(conn, species: config.Species, topic: topics.Topic) -> bool:
+    """Whether this pair's papers were collected with search terms that are not the current ones.
+
+    No recorded query beside stored papers means the same: editing a topic clears the record.
+    """
+    row = conn.execute("SELECT query FROM ingest_state WHERE topic_key = ? AND species_key = ?",
+                       (topic.key, species.key)).fetchone()
+    if row is None:
+        return conn.execute("SELECT 1 FROM doc_pair WHERE topic_key = ? AND species_key = ? LIMIT 1",
+                            (topic.key, species.key)).fetchone() is not None
+    return row["query"] != build_query(species, topic) and not row["query"].startswith("(migrated")
+
+
 def ingest_species(
     conn,
     species: config.Species,
@@ -308,6 +333,7 @@ def ingest_species(
     # A sampled corpus is drawn from the WHOLE matching literature, which takes several
     # requests; an unsampled panel species is small enough for one.
     unreachable = 0
+    changed = terms_changed(conn, species, topic)
     if search_fn:
         pmids, total = list(search_fn(term)), 0
         total = len(pmids)
@@ -316,6 +342,15 @@ def ingest_species(
     else:
         pmids = esearch(term, retmax=retmax)
         total = len(pmids)
+    matching = set(pmids)
+    if changed and sample is None and not search_fn and len(pmids) >= min(retmax, ESEARCH_CAP):
+        # A capped search cannot say what the new terms exclude, so ask for the whole list.
+        # Only the newest are stored either way.
+        whole, _, missed = esearch_all(term, log=log)
+        if missed:
+            raise RuntimeError(f"{missed} matching papers cannot be listed, so there is no telling "
+                               "which stored ones the new search terms exclude")
+        matching |= set(whole)
     sampled_from = 0
     if sample is not None and len(pmids) > sample:
         # What the sample was actually drawn from, never the headline count: reporting
@@ -334,16 +369,10 @@ def ingest_species(
     for d in docs:
         db.upsert_doc(conn, d, species.key, topic_key=topic.key)
     conn.commit()
-    previous = conn.execute("SELECT query FROM ingest_state WHERE topic_key = ? AND species_key = ?",
-                            (topic.key, species.key)).fetchone()
-    # No recorded query means `cora topics --add` cleared it because the terms were edited
-    # (or a first fetch, which has nothing to release). A capped search cannot say what the
-    # new terms exclude, so it releases nothing.
-    requeried = (previous is None or (previous["query"] != term and
-                                      not previous["query"].startswith("(migrated"))) and len(pmids) < min(retmax, ESEARCH_CAP)
-    # Nothing found is a real answer, because a failed search raises. PMIDs found but nothing
-    # fetched is not one, so it changes nothing.
-    if (docs or not pmids) and (sample is not None or requeried):
+    # What the SEARCH returned decides what stays, not what was fetched: a failed search raises,
+    # and a paper missing from a fetch still matches. When only the draw changed, a new sample
+    # that fetched nothing does not replace a good one.
+    if changed or (sample is not None and (docs or not pmids)):
         # Re-sampling REPLACES the previous sample. `recheck` sends the user here precisely
         # to stop a comparator corpus growing without bound, but an upsert-only ingest left
         # both draws in place: the seeded sample indexes into the id list, so a universe
@@ -354,8 +383,7 @@ def ingest_species(
         # in four topics and rat in all five, each with a different query and therefore a
         # disjoint sample, so a species-wide delete wiped the previous topic's sample while
         # `record_ingest` still marked that pair done, leaving it silently empty.
-        # What the SEARCH returned, not what was parsed: a paper missing from a fetch still matches.
-        keep = set(pmids)
+        keep = set(pmids) if sample is not None else matching
         gone = [r["pmid"] for r in conn.execute(
             "SELECT pmid FROM doc_pair WHERE topic_key = ? AND species_key = ?",
             (topic.key, species.key)).fetchall() if r["pmid"] not in keep]
@@ -381,10 +409,7 @@ class IngestIncomplete(RuntimeError):
 def changed_terms(conn, pairs: list[tuple[str, str]]) -> list[tuple[str, str]]:
     """Pairs last fetched with search terms that are no longer the topic's."""
     registry = topics.all_topics(conn)
-    recorded = {(r["topic_key"], r["species_key"]): r["query"]
-                for r in conn.execute("SELECT topic_key, species_key, query FROM ingest_state")}
-    return [p for p in pairs if p in recorded and not recorded[p].startswith("(migrated")
-            and recorded[p] != build_query(config.SPECIES[p[1]], registry[p[0]])]
+    return [(tk, sk) for tk, sk in pairs if terms_changed(conn, config.SPECIES[sk], registry[tk])]
 
 
 def ingest_all(
@@ -410,16 +435,24 @@ def ingest_all(
     failed: list[str] = []
     manifest = load_manifest() or _empty_manifest()
     manifest.setdefault("pairs", {})
+    down = 0
     for tk, sk in pairs:
+        if down == 2:
+            # Each failure has already retried for a while. Trying every remaining pair
+            # against a dead connection would take hours to say the same thing.
+            failed.append(f"{pair_id(tk, sk)} (not attempted)")
+            continue
         sp = config.SPECIES[sk]
         try:
             r = ingest_species(conn, sp, registry[tk], log=log, search_fn=search_fn, fetch_fn=fetch_fn,
                                sample=config.CONTROL_SAMPLE if sp.control else None)
         except Exception as e:  # network, NCBI outage: the other pairs may still work
             conn.rollback()
+            down = down + 1 if isinstance(e, PubMedUnreachable) else 0
             failed.append(f"{pair_id(tk, sk)} ({e})")
             log(f"[{pair_id(tk, sk)}] failed: {e}")
             continue
+        down = 0
         results.append(r)
         manifest["pairs"][pair_id(tk, sk)] = {
             "topic": tk, "species": sk, "query": r["query"], "date": r["date"], "updated": r["date"],
@@ -490,25 +523,18 @@ def update_species(
     docs = (fetch_fn or fetch_docs)(new, tag, log=log) if new else []
     # A re-check only adds. If the search terms changed since the last full fetch, recording
     # the new ones here would tell `cora ingest` the old papers had already been released.
-    recorded = conn.execute("SELECT query FROM ingest_state WHERE topic_key = ? AND species_key = ?",
-                            (topic.key, species.key)).fetchone()
-    held = conn.execute("SELECT 1 FROM doc_pair WHERE topic_key = ? AND species_key = ? LIMIT 1",
-                        (topic.key, species.key)).fetchone()
-    stale_terms = (recorded["query"] != term and not recorded["query"].startswith("(migrated")
-                   if recorded else held is not None)
+    stale_terms = terms_changed(conn, species, topic)
     for d in docs:
         db.upsert_doc(conn, d, species.key, topic_key=topic.key)
     conn.commit()
     if stale_terms:
-        log(f"[{tag}] its search terms changed since it was last fetched in full - run "
-            f"`cora ingest --topic {topic.key} --species {species.key}`")
+        log(f"[{tag}] its search terms changed since it was last fetched in full")
     elif new:
         db.record_ingest(conn, topic.key, species.key, term, len(current), len(docs), accumulate=True)
     log(f"[{tag}] {len(current)} PMIDs now; {len(new)} new, {len(gone)} no longer returned; stored {len(docs)}")
     return {
         "topic": topic.key, "species": species.key, "query": term, "pmids": current, "new": new,
         "gone": gone, "stored": len(docs), "docs": docs, "date": db.today(),
-        "stale_terms": stale_terms,
     }
 
 

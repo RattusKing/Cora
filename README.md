@@ -394,9 +394,9 @@ Cancer resistance is the one strong, broad result: across four species in three 
 Diapause and hyaluronan come from **one species each** (killifish, naked mole-rat), so the
 report flags them — enrichment is not convergence, and the two are shown side by side.
 
-Papers that tested a mechanism and found **no effect** are left out of the rates and listed
-under the table (8 of the telomere papers in this panel, for example, against none in the
-comparators).
+Papers whose only word on a mechanism is that it had **no effect** are left out of the rates
+and listed under the table (six comparator papers and two panel papers for oxidative stress,
+for example). A paper that reports both counts as a mention.
 
 A rate is the share of papers the extractor has **read**, so a database from before this
 feature needs `cora graph build` once, and the report says so instead of guessing.
