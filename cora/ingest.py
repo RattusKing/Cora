@@ -48,11 +48,14 @@ def _get(url: str, retries: int = 4, timeout: int = 60) -> bytes:
 
 
 def _pubmed_answers() -> bool:
+    """One tiny search, with the usual retries. Being refused still means it is up."""
     try:
-        _get(f"{config.EUTILS_BASE}/einfo.fcgi", retries=1, timeout=15)
+        _get(f"{config.EUTILS_BASE}/esearch.fcgi?" + _params({"term": "aging", "retmax": "1"}))
         return True
-    except Exception:
+    except PubMedUnreachable:
         return False
+    except RuntimeError:
+        return True
 
 
 def _params(extra: dict) -> str:
@@ -76,9 +79,23 @@ def build_query(species: config.Species, topic: topics.Topic | None = None) -> s
 ESEARCH_CAP = 9999
 
 
-def _esearch_once(term: str, retmax: int, lo: int | None = None,
-                  hi: int | None = None) -> tuple[int, list[str]]:
+class IncompleteList(RuntimeError):
+    """PubMed listed fewer ids than it counted."""
+
+
+def _esearch_once(term: str, retmax: int, lo: int | None = None, hi: int | None = None,
+                  tries: int = 3) -> tuple[int, list[str]]:
     """One esearch: the size of the matching set, and up to `retmax` of its ids."""
+    for left in reversed(range(tries)):
+        try:
+            return _esearch_reply(term, retmax, lo, hi)
+        except IncompleteList:
+            if not left:
+                raise
+    raise AssertionError("unreachable")
+
+
+def _esearch_reply(term: str, retmax: int, lo: int | None, hi: int | None) -> tuple[int, list[str]]:
     params = {"term": term, "retmax": str(min(retmax, ESEARCH_CAP)), "retmode": "json",
               "datetype": "edat"}
     if lo is not None:
@@ -112,7 +129,7 @@ def _esearch_once(term: str, retmax: int, lo: int | None = None,
     if len(ids) < expected:
         # Papers missing from this list are released as no longer matching, so there is no
         # tolerance: PubMed listed every id it counted in 60 of 60 live searches.
-        raise RuntimeError(f"PubMed reported {count} papers but listed only {len(ids)}; try again")
+        raise IncompleteList(f"PubMed reported {count} papers but listed only {len(ids)}; try again")
     return count, ids
 
 
@@ -305,16 +322,11 @@ def _snapshot_tag(topic_key: str, species_key: str) -> str:
 # --- full ingest ------------------------------------------------------------
 
 def terms_changed(conn, species: config.Species, topic: topics.Topic) -> bool:
-    """Whether this pair's papers were collected with search terms that are not the current ones.
-
-    No recorded query beside stored papers means the same: editing a topic clears the record.
-    """
+    """Whether this pair was last fetched with search terms that are not the current ones."""
     row = conn.execute("SELECT query FROM ingest_state WHERE topic_key = ? AND species_key = ?",
                        (topic.key, species.key)).fetchone()
-    if row is None:
-        return conn.execute("SELECT 1 FROM doc_pair WHERE topic_key = ? AND species_key = ? LIMIT 1",
-                            (topic.key, species.key)).fetchone() is not None
-    return row["query"] != build_query(species, topic) and not row["query"].startswith("(migrated")
+    return (row is not None and row["query"] != build_query(species, topic)
+            and not row["query"].startswith("(migrated"))
 
 
 def ingest_species(
@@ -444,7 +456,7 @@ def ingest_all(
     failed: list[str] = []
     manifest = load_manifest() or _empty_manifest()
     manifest.setdefault("pairs", {})
-    down = False
+    down, in_a_row = False, 0
     for tk, sk in pairs:
         if down:
             # Trying every remaining pair against a dead connection, each with its own
@@ -457,11 +469,14 @@ def ingest_all(
                                sample=config.CONTROL_SAMPLE if sp.control else None)
         except Exception as e:  # network, NCBI outage: the other pairs may still work
             conn.rollback()
-            # One search timing out is not an outage, so ask before giving up on the rest.
-            down = isinstance(e, PubMedUnreachable) and not _pubmed_answers()
+            # One search timing out is not an outage, so ask before giving up on the rest. Three
+            # in a row is one, whatever a tiny search says: fetching abstracts may be what is down.
+            in_a_row = in_a_row + 1 if isinstance(e, PubMedUnreachable) else 0
+            down = in_a_row >= 3 or (in_a_row > 0 and not _pubmed_answers())
             failed.append(f"{pair_id(tk, sk)} ({e})")
             log(f"[{pair_id(tk, sk)}] failed: {e}")
             continue
+        in_a_row = 0
         results.append(r)
         manifest["pairs"][pair_id(tk, sk)] = {
             "topic": tk, "species": sk, "query": r["query"], "date": r["date"], "updated": r["date"],

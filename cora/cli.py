@@ -731,25 +731,18 @@ def _add_topic(conn, args):
             # No terminal to ask at: storing a topic that finds nothing would look like it
             # worked and then return no cards. Refuse, and say how to override.
             sys.exit("not stored - fix the species or the terms, or re-run with --force")
-    # Re-adding or editing a topic whose query changed must re-fetch: the abstracts already
-    # stored were collected under the OLD terms, and `cora setup` skips any pair it has
-    # already ingested, so nothing else would ever notice.
-    previous = registry_of(conn).get(spec.key)
-    changed = previous is not None and (previous.terms != spec.terms or set(previous.species) != set(spec.species))
     db.save_custom_topic(conn, spec.key, tp.to_json(spec))
-    if changed:
-        n = db.forget_ingest_state(conn, spec.key)
-        print(f"\nits query changed, so {n} topic/species pair(s) are marked un-ingested and will be fetched again.")
+    # Each pair's record keeps the search that collected it, so `cora setup` sees which ones no
+    # longer match. Clearing the records instead lost that, and re-fetched pairs that had not changed.
+    stale = ingest.changed_terms(conn, topics.pairs([spec.key], None, conn))
+    if stale:
+        print(f"\nits query changed, so {len(stale)} topic/species pair(s) will be fetched again.")
     enabled = db.enabled_topics(conn) or [topics.DEFAULT_TOPIC]
     if spec.key not in enabled:
         enabled = enabled + [spec.key]
     db.set_enabled_topics(conn, enabled)
     print(f"\nstored custom topic {spec.key!r} and enabled it. Run `cora setup` to fetch its abstracts.")
     print(f"share it: cora topics --export {spec.key} > {spec.key}.json")
-
-
-def registry_of(conn):
-    return topics.all_topics(conn)
 
 
 def _graph_mechanisms() -> list[str]:

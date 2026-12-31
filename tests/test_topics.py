@@ -325,14 +325,29 @@ def test_removing_a_custom_topic_releases_links_but_keeps_abstracts(conn):
     assert db.docs_by_pmid(conn, ["7777"])["7777"]["abstract"]  # the abstract is still there
 
 
-def test_an_edited_topic_is_marked_for_re_ingest(conn):
-    t = topics.custom_topic(key="mine", name="Mine", question="q?", terms="narrow[Title/Abstract]",
-                            species=["hydra"], mechanisms=["stem_cells"])
-    db.save_custom_topic(conn, t.key, topics.to_json(t))
-    db.record_ingest(conn, "mine", "hydra", "narrow", 40, 40)
-    assert ("mine", "hydra") in db.ingested_pairs(conn)
-    assert db.forget_ingest_state(conn, "mine") == 1
-    assert ("mine", "hydra") not in db.ingested_pairs(conn)  # `cora setup` fetches it again
+def test_editing_a_topic_refetches_only_the_pairs_whose_search_changed(monkeypatch, tmp_path, capsys):
+    """Run through the real command. Adding a species changes no existing search."""
+    from cora import cli, ingest
+
+    monkeypatch.setattr(config, "DB_PATH", tmp_path / "cora.db")
+    monkeypatch.setattr(ingest, "esearch", lambda term, retmax=0: ["1"])
+
+    def add(terms, species):
+        t = topics.custom_topic(key="mine", name="Mine", question="q?", terms=terms,
+                                species=species, mechanisms=["stem_cells"])
+        f = tmp_path / "t.json"; f.write_text(topics.to_json(t))
+        monkeypatch.setattr("sys.argv", ["cora", "topics", "--add", "--file", str(f)])
+        cli.main()
+        return capsys.readouterr().out
+    add("narrow[Title/Abstract]", ["hydra"])
+    conn = db.connect(tmp_path / "cora.db")
+    t = topics.all_topics(conn)["mine"]
+    db.record_ingest(conn, "mine", "hydra", ingest.build_query(config.SPECIES["hydra"], t), 40, 40)
+    assert "will be fetched again" not in add("narrow[Title/Abstract]", ["hydra", "axolotl"])
+    pairs = [("mine", "hydra"), ("mine", "axolotl")]
+    assert ingest.changed_terms(conn, pairs) == []
+    assert "1 topic/species pair(s) will be fetched again" in add("wide[Title/Abstract]", ["hydra", "axolotl"])
+    assert ingest.changed_terms(conn, pairs) == [("mine", "hydra")]
 
 
 def test_scoped_species_counts_stay_inside_the_panel(conn):

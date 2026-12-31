@@ -595,25 +595,23 @@ def enrichment(
     # Derived from the comparator papers actually IN this comparison, not from a
     # database-wide lookup: mouse papers ingested only under another topic would otherwise
     # put "house mouse" in a header for a comparison it contributed nothing to.
-    contributing: set[str] = set()
-    if ctl and sides["control"]:
-        in_scope = sorted(sides["control"])
-        for chunk in (in_scope[i:i + 400] for i in range(0, len(in_scope), 400)):
-            marks = ",".join("?" * len(chunk))
-            cmarks = ",".join("?" * len(ctl))
-            contributing |= {r["species_key"] for r in conn.execute(
-                f"""SELECT DISTINCT species_key FROM doc_species
-                    WHERE pmid IN ({marks}) AND species_key IN ({cmarks})""",
-                list(chunk) + sorted(ctl))}
+    # `doc_pair`, not `doc_species`: a mouse paper that another topic also drew as a rat paper
+    # does not make rat part of this comparison.
+    contributing = {r["species_key"] for r in conn.execute(
+        "SELECT pmid, species_key FROM doc_pair WHERE topic_key = ?", (tks[0],))
+        if r["species_key"] in ctl and r["pmid"] in sides["control"]}
     # Never fetched, as opposed to stored and waiting to be read, which `unread` covers.
     recorded = db.ingested_pairs(conn)
     fetched = recorded | {(r["topic_key"], r["species_key"]) for r in conn.execute(
         "SELECT DISTINCT topic_key, species_key FROM doc_pair")}
     missing = sorted(sp for sp in ctl if (tks[0], sp) not in fetched)
-    # Editing a topic clears its record. Once any pair has been fetched again, the ones still
-    # without a record hold papers from the old terms.
-    stale = (sorted(sk for _, sk in ingest.changed_terms(conn, topics_mod.pairs(tks, None, conn)))
-             if any(tk == tks[0] for tk, _ in recorded) else [])
+    stale = sorted(sk for _, sk in ingest.changed_terms(conn, topics_mod.pairs(tks, None, conn)))
+    not_compared = sorted(ctl - contributing)
+    waiting = sum(unread.values())
+    # Everything the numbers leave out, worded once for the cards and both web pages.
+    gaps = ([f"{', '.join(not_compared)} not compared"] if not_compared else []) + (
+        [f"{waiting} stored papers not read yet"] if waiting else []) + (
+        [f"{', '.join(stale)} fetched with older search terms"] if stale else [])
     raw: dict[str, float] = {}
     rows: dict[str, dict] = {}
     for m in vocab:
@@ -677,7 +675,8 @@ def enrichment(
             "support_note": ("one species only" if len(panel_support[m]) == 1 else
                              "reviews only, no primary study" if a_ and not panel_support[m] else ""),
             "missing_controls": missing,
-            "not_compared": sorted(ctl - contributing),
+            "not_compared": not_compared,
+            "gap_note": "; ".join(gaps),
             "stale_terms": stale,
             "narrowed_out": narrowed,
             "topic": tks[0],

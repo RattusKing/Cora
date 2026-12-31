@@ -209,8 +209,8 @@ def _enrichment_phrase(e: dict) -> str:
     # The comparison's own species count, not the card's: across topics or extractors the
     # card can list several species while this rate rests on one.
     only = f" · {e['support_note']}, so not convergence" if e.get("support_note") else ""
-    if e.get("not_compared"):
-        only += f" · incomplete: {', '.join(e['not_compared'])} not compared"
+    if e.get("gap_note"):
+        only += f" · incomplete: {e['gap_note']}"
     return (f"{size} as common as in {names} ({e['panel_rate']}% vs {e['control_rate']}% of "
             f"papers, q={e['q']:.3f}){tail}{coarse}{only}")
 

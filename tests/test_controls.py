@@ -1454,10 +1454,6 @@ def test_new_search_terms_release_what_only_the_old_ones_matched(fresh):
     assert _col(fresh, in_topic) == ["a", "b", "c"]
     run("narrow", ["a"])
     assert _col(fresh, in_topic) == ["a"] and _col(fresh, "SELECT pmid FROM docs") == ["a", "b", "c"]
-    run("broad", ["a", "b"])
-    db.forget_ingest_state(fresh, "aging")  # what `cora topics --add` does on an edit
-    run("narrow", ["a"])
-    assert _col(fresh, in_topic) == ["a"]
 
 
 def test_the_mechanism_endpoint_can_be_asked_about_the_topic_converge_showed(tmp_path):
@@ -1522,7 +1518,8 @@ def test_a_capped_search_asks_for_the_whole_list_before_releasing(monkeypatch, f
     newest = [f"n{i}" for i in range(ingest.ESEARCH_CAP)]
     monkeypatch.setattr(ingest, "esearch", lambda term, retmax=0: newest)
     monkeypatch.setattr(ingest, "esearch_all", lambda term, log=None: (newest + whole, 20000, 0))
-    _paper(fresh, "old", "naked_mole_rat"); fresh.commit()
+    _paper(fresh, "old", "naked_mole_rat")
+    db.record_ingest(fresh, "aging", "naked_mole_rat", "old terms", 1, 1)
     ingest.ingest_species(fresh, config.SPECIES["naked_mole_rat"], topics.BUILTIN["aging"],
                           fetch_fn=_fetch, log=lambda *a: None)
     held = _held(fresh)
@@ -1534,7 +1531,8 @@ def test_changed_terms_release_papers_even_when_nothing_new_is_stored(fresh, fou
     """Otherwise the new terms are recorded and nothing ever notices the old papers again."""
     from cora import ingest
 
-    _paper(fresh, "old", "naked_mole_rat"); fresh.commit()
+    _paper(fresh, "old", "naked_mole_rat")
+    db.record_ingest(fresh, "aging", "naked_mole_rat", "old terms", 1, 1)
     ingest.ingest_species(fresh, config.SPECIES["naked_mole_rat"], topics.BUILTIN["aging"],
                           search_fn=lambda q: found, fetch_fn=fetch or _fetch, log=lambda *a: None)
     assert _held(fresh) == []
@@ -1551,9 +1549,6 @@ def test_a_recheck_does_not_hide_that_the_terms_changed(fresh):
     ingest.update_species(fresh, sp, None, new, search_fn=lambda q: ["a", "c"], **quiet)
     ingest.ingest_species(fresh, sp, new, search_fn=lambda q: ["a", "c"], **quiet)
     assert _held(fresh) == ["a", "c"]
-    db.forget_ingest_state(fresh, "aging")
-    ingest.update_species(fresh, sp, None, new, search_fn=lambda q: ["a", "c", "d"], **quiet)
-    assert not db.ingested_pairs(fresh), "setup would skip a pair whose terms were edited"
 
 
 def test_one_failing_pair_does_not_stop_the_others(monkeypatch, tmp_path, fresh):
@@ -1677,6 +1672,9 @@ def test_a_count_without_its_ids_is_an_error_not_an_empty_result(monkeypatch):
             ingest.esearch("x")
     monkeypatch.setattr(ingest, "_get", lambda *a, **k: b'{"esearchresult": {"count": "0", "idlist": []}}')
     assert ingest.esearch("x") == []
+    replies = [b'{"esearchresult": {"count": "2", "idlist": ["1"]}}', b'{"esearchresult": {"count": "2", "idlist": ["1", "2"]}}']
+    monkeypatch.setattr(ingest, "_get", lambda *a, **k: replies.pop(0))
+    assert ingest.esearch("x") == ["1", "2"], "one short reply is asked for again"
 
 
 def test_stored_but_unread_comparators_are_not_called_missing(fresh):
@@ -1687,7 +1685,20 @@ def test_stored_but_unread_comparators_are_not_called_missing(fresh):
     assert "INCOMPLETE: fruit_fly, rat not in this comparison" in text
     from cora.card import _enrichment_phrase
     e = graph.enrichment(fresh, ["aging"])["rows"]["dna_repair"]
-    assert "incomplete: fruit_fly, rat not compared" in _enrichment_phrase(e)
+    assert "incomplete: fruit_fly, rat not compared; 2 stored papers not read yet" in _enrichment_phrase(e)
+
+
+def test_a_paper_shared_with_another_topic_does_not_count_its_animal_as_compared(fresh):
+    """Seen on the real corpus: with nearly every rat paper unread, two papers that mouse had
+    also drawn kept rat in the header, and DNA repair moved from 2.97x to 2.18x in silence."""
+    from cora.card import _enrichment_phrase
+
+    _seed(fresh, panel_hits=20, control_hits=5)
+    db.upsert_doc(fresh, {"pmid": "c0", "title": "t", "abstract": NOTHING, "journal": "J", "pub_year": 2020,
+                          "pub_types": [], "flags": [], "retrieved_at": ""}, "rat", topic_key="regeneration")
+    fresh.commit(); _mark_read(fresh)
+    e = graph.enrichment(fresh, ["aging"])["rows"]["dna_repair"]
+    assert e["controls"] == ["mouse"] and "rat not compared" in _enrichment_phrase(e)
 
 
 def test_a_comparator_whose_search_found_nothing_is_still_named(fresh):
@@ -1705,6 +1716,7 @@ def test_an_edited_topic_fetched_only_in_part_says_its_searches_are_mixed(fresh)
     assert "MIXED SEARCHES" not in graph.render_enrichment_by_topic(fresh, ["aging"])
     sp = config.SPECIES["naked_mole_rat"]
     db.record_ingest(fresh, "aging", sp.key, ingest.build_query(sp, topics.BUILTIN["aging"]), 60, 60)
+    db.record_ingest(fresh, "aging", "mouse", "old terms", 100, 100)
     assert "MIXED SEARCHES: mouse" in graph.render_enrichment_by_topic(fresh, ["aging"])
 
 
@@ -1755,7 +1767,7 @@ def test_an_outage_stops_the_fetch_but_one_bad_pair_does_not(monkeypatch, tmp_pa
     monkeypatch.setattr(config, "MANIFEST_PATH", tmp_path / "manifest.json")
     pairs = topics.pairs(["aging"], None, fresh, controls=False)[:5]
     for error, up, tried in ((ingest.PubMedUnreachable("offline"), False, 1),
-                             (ingest.PubMedUnreachable("this search timed out"), True, 5),
+                             (ingest.PubMedUnreachable("fetching is down"), True, 3),
                              (RuntimeError("bad query"), False, 5)):
         monkeypatch.setattr(ingest, "_pubmed_answers", lambda: up)
         calls = []
@@ -1766,6 +1778,28 @@ def test_an_outage_stops_the_fetch_but_one_bad_pair_does_not(monkeypatch, tmp_pa
         with pytest.raises(ingest.IngestIncomplete, match="5 of 5") as e:
             ingest.ingest_all(fresh, search_fn=search, fetch_fn=_fetch, log=lambda *a: None, pairs=pairs)
         assert len(calls) == tried and str(e.value).count("not attempted") == 5 - tried
+
+    calls = []
+
+    def two_slow_ones(term):
+        calls.append(term)
+        if len(calls) < 3:
+            raise ingest.PubMedUnreachable("this search timed out")
+        return ["a"]
+    monkeypatch.setattr(ingest, "_pubmed_answers", lambda: True)
+    with pytest.raises(ingest.IngestIncomplete, match="2 of 5"):
+        ingest.ingest_all(fresh, search_fn=two_slow_ones, fetch_fn=_fetch, log=lambda *a: None, pairs=pairs)
+
+
+def test_being_refused_still_means_pubmed_is_up(monkeypatch):
+    from cora import ingest
+
+    for error, up in ((None, True), (RuntimeError("HTTP 400"), True), (ingest.PubMedUnreachable("no route"), False)):
+        def get(*a, **k):
+            if error:
+                raise error
+        monkeypatch.setattr(ingest, "_get", get)
+        assert ingest._pubmed_answers() is up
 
 
 def test_only_an_outage_counts_as_unreachable(monkeypatch):

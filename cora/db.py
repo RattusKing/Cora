@@ -830,17 +830,6 @@ def record_extraction(conn: sqlite3.Connection, pmid: str, topic_keys: list[str]
         [(pmid, t, extractor) for t in topic_keys])
 
 
-def forget_ingest_state(conn: sqlite3.Connection, topic_key: str) -> int:
-    """Forget that a topic's pairs were fetched, so the next `cora setup` fetches them again.
-
-    Used when a topic's query changes: the stored abstracts were collected under the old
-    terms, and nothing else would ever notice.
-    """
-    n = conn.execute("DELETE FROM ingest_state WHERE topic_key = ?", (topic_key,)).rowcount
-    conn.commit()
-    return n
-
-
 def ingested_pairs(conn: sqlite3.Connection) -> set[tuple[str, str]]:
     try:
         rows = conn.execute("SELECT topic_key, species_key FROM ingest_state").fetchall()
