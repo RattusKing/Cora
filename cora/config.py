@@ -70,6 +70,15 @@ def _or(*names: str) -> str:
     return "(" + " OR ".join(f'"{n}"{TA}' if (" " in n or "-" in n) else f"{n}{TA}" for n in names) + ")"
 
 
+def _but_not(query: str, *names: str) -> str:
+    """`query` without papers naming a look-alike.
+
+    The common plurals comparators need also match other animals, several of which have the
+    very trait being compared: `rats` finds mole-rats, `dogs` finds prairie dogs.
+    """
+    return f"({query} NOT {_or(*names)})"
+
+
 _BAT_GENERA = ("Myotis", "Rhinolophus", "Pteropus", "Desmodus", "Eptesicus", "Nyctalus",
                "Miniopterus", "Carollia", "Artibeus", "Tadarida", "Hipposideros", "Rousettus")
 
@@ -303,14 +312,16 @@ SPECIES: dict[str, Species] = {
 CONTROLS: dict[str, Species] = {
     "mouse": Species(
         key="mouse", name="house mouse", binomial="Mus musculus", taxid=10090,
-        query=_or("Mus musculus", "house mouse", "mice", "murine"),
+        query=_but_not(_or("Mus musculus", "house mouse", "mice", "murine"),
+                       "spiny mouse", "spiny mice"),
         class_="Mammalia", phylum="Chordata", control=True,
         control_reason="The default mammalian model: ~3-year lifespan, cancer-prone, scars "
                        "rather than regenerating. The animal most aging claims are measured against.",
     ),
     "rat": Species(
         key="rat", name="brown rat", binomial="Rattus norvegicus", taxid=10116,
-        query=_or("Rattus norvegicus", "brown rat", "rats", "Wistar", "Sprague-Dawley"),
+        query=_but_not(_or("Rattus norvegicus", "brown rat", "rats", "Wistar", "Sprague-Dawley"),
+                       "mole rat", "mole rats", "kangaroo rat", "kangaroo rats"),
         class_="Mammalia", phylum="Chordata", control=True,
         control_reason="~3-year lifespan, cancer-prone, no torpor, and the standard model for "
                        "disuse muscle and bone loss - the contrast hibernators are interesting against.",
@@ -331,7 +342,8 @@ CONTROLS: dict[str, Species] = {
     ),
     "dog": Species(
         key="dog", name="domestic dog", binomial="Canis lupus familiaris", taxid=9615,
-        query=_or("Canis familiaris", "Canis lupus familiaris", "domestic dog", "dogs", "canine"),
+        query=_but_not(_or("Canis familiaris", "Canis lupus familiaris", "domestic dog", "dogs", "canine"),
+                       "prairie dog", "prairie dogs", "raccoon dog", "raccoon dogs"),
         class_="Mammalia", phylum="Chordata", control=True,
         control_reason="Among the highest cancer incidence of any mammal (roughly a quarter of "
                        "deaths), and does not hibernate.",
@@ -345,7 +357,8 @@ CONTROLS: dict[str, Species] = {
     ),
     "pig": Species(
         key="pig", name="domestic pig", binomial="Sus scrofa", taxid=9823,
-        query=_or("Sus scrofa", "domestic pig", "pigs", "porcine", "swine"),
+        query=_but_not(_or("Sus scrofa", "domestic pig", "pigs", "porcine", "swine"),
+                       "guinea pig", "guinea pigs"),
         class_="Mammalia", phylum="Chordata", control=True,
         control_reason="A large non-hibernating mammal, and the usual large-animal model for "
                        "organ preservation - the application hibernation claims are aimed at.",

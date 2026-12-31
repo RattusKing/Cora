@@ -1333,3 +1333,161 @@ def test_blank_and_real_rows_have_identical_keys(fresh):
     blank = next(r for r in rows if r["panel_absent"])
     assert set(real) == set(blank)
     assert {k: type(v) for k, v in real["direction"].items()} == {k: type(v) for k, v in blank["direction"].items()}
+
+
+# --- the comparison itself: who is in it, and what each number may claim ----------------
+
+def _build(conn, topic="aging", extractor=None):
+    return graph.build(conn, extractor, topic_keys=[topic], log=lambda *a: None)
+
+
+def test_comparator_searches_exclude_animals_that_have_the_trait():
+    """`rats` finds mole-rats and `dogs` finds prairie dogs, which hibernate."""
+    for key, name in (("rat", "mole rats"), ("dog", "prairie dogs"), ("dog", "raccoon dogs"),
+                      ("pig", "guinea pigs"), ("mouse", "spiny mice")):
+        kept, _, excluded = config.SPECIES[key].query.partition(" NOT ")
+        assert f'"{name}"' in excluded and f'"{name}"' not in kept
+
+
+def test_the_hibernation_search_excludes_hibernating_heart_muscle_on_both_sides():
+    from cora import ingest
+
+    for sp in ("pig", "dog", "rat", "ground_squirrel"):
+        q = ingest.build_query(config.SPECIES[sp], topics.BUILTIN["hibernation"])
+        assert '"hibernating myocardium"' in q.split(" NOT ")[-1]
+
+
+def test_a_minimum_tier_applies_to_reviews_too(fresh):
+    _seed(fresh, panel_hits=0, control_hits=0, n_panel=20, n_ctl=20)
+    for i in range(10):
+        fresh.execute("""INSERT INTO findings (pmid, species_key, mechanism, hallmarks, tier, direction,
+                         evidence_type, quote, extractor, created_at)
+                         VALUES (?,'naked_mole_rat','telomere','[]','mention',NULL,'review','q','lexicon-v1','')""",
+                      (f"p{i}",))
+    fresh.commit()
+    def hits(tier): return graph.enrichment(fresh, ["aging"], min_tier=tier)["rows"]["telomere"]["panel_papers_with"]
+    assert (hits("mention"), hits("intervention")) == (10, 0)
+
+
+def test_a_bound_on_the_wrong_side_of_one_is_not_given_as_a_ratio(fresh):
+    """One hit in 400 panel papers against none in 80 read "at least 0.4x more common"."""
+    _seed(fresh, panel_hits=1, control_hits=0, n_panel=400, n_ctl=80)
+    row = graph.enrichment(fresh, ["aging"])["rows"]["dna_repair"]
+    assert row["enrichment"] is None and row["direction"] == "too_few"
+    text = graph.render_enrichment_by_topic(fresh, ["aging"])
+    assert "too few papers for a ratio: dna_repair" in text and "under-represented" not in text
+
+    from cora.card import _enrichment_phrase
+    assert "too few papers" in _enrichment_phrase(row)
+
+
+@pytest.mark.parametrize("reply", ['{"error":"API rate limit exceeded"}', '{"esearchresult":{"count":"?"}}'])
+def test_a_reply_without_a_count_is_an_error_not_an_empty_result(monkeypatch, reply):
+    from cora import ingest
+
+    monkeypatch.setattr(ingest, "_get", lambda *a, **k: reply.encode())
+    monkeypatch.setattr(config, "EUTILS_SLEEP", 0)
+    with pytest.raises(RuntimeError, match="no result count"):
+        ingest.esearch_all("x")
+
+
+def test_a_sample_is_not_drawn_from_a_short_set(monkeypatch):
+    from cora import ingest
+
+    def once(term, retmax, lo=None, hi=None):
+        if lo is None:
+            return 20000, [str(i) for i in range(9999)]
+        return (0, []) if hi < 2000 else (5000, [str(i) for i in range(5000)])
+    monkeypatch.setattr(ingest, "_esearch_once", once)
+    with pytest.raises(RuntimeError, match="incomplete set"):
+        ingest.esearch_all("x")
+
+
+def test_a_drafter_is_never_told_a_paper_shows_the_pattern_in_a_comparator(fresh):
+    from cora import connect, generate
+    from cora.llm import MockLLM
+
+    for sp in ("mouse", "naked_mole_rat"):
+        _paper(fresh, "both", sp, text="Telomere length was maintained across the lifespan. " * 3)
+    fresh.commit()
+    seen = []
+
+    class Spy(MockLLM):
+        def draft(self, query, passages, *a, **k):
+            seen.extend(passages)
+            return super().draft(query, passages, *a, **k)
+    generate.ask(fresh, "telomere length", llm=Spy(), topic_keys=["aging"])
+    assert [p["species"] for p in seen] == [["naked_mole_rat"]]
+    assert connect._species_of({"species": ["mouse", "naked_mole_rat"]}) == {
+        "species": ["naked_mole_rat"], "compared_against": ["mouse"]}
+
+
+def test_a_paper_that_gains_a_species_after_being_read_must_be_read_again(fresh):
+    text = "Telomere length was increased in these animals. " * 3
+    _paper(fresh, "c0", "mouse", text=text); _paper(fresh, "p0", "naked_mole_rat", text=text)
+    _paper(fresh, "c1", "mouse", text=text)
+    fresh.commit()
+    _build(fresh)
+    _paper(fresh, "c1", "mouse", text=text)  # the same paper fetched again changes nothing
+    assert graph.enrichment(fresh, ["aging"])["unread"] == {"panel": 0, "control": 0}
+    _paper(fresh, "c0", "naked_mole_rat", text=text)
+    e = graph.enrichment(fresh, ["aging"])
+    assert e["unread"] == {"panel": 1, "control": 0} and e["rows"]["telomere"]["panel_rate"] == 100.0
+
+
+def test_new_search_terms_release_what_only_the_old_ones_matched(fresh):
+    """For panel species too. The text stays, because a card may already quote it."""
+    from dataclasses import replace
+
+    from cora import ingest
+
+    def run(terms, ids):
+        ingest.ingest_species(
+            fresh, config.SPECIES["naked_mole_rat"], replace(topics.BUILTIN["aging"], terms=terms),
+            search_fn=lambda q: list(ids), log=lambda *a: None,
+            fetch_fn=lambda pmids, tag, log=None: [
+                {"pmid": x, "title": "t", "abstract": NOTHING, "journal": "J", "pub_year": 2020,
+                 "pub_types": [], "flags": [], "retrieved_at": ""} for x in pmids])
+    in_topic = "SELECT pmid FROM doc_topic WHERE topic_key = 'aging'"
+    run("broad", ["a", "b", "c"])
+    run("broad", ["a", "b"])       # same terms: a paper PubMed stops returning is kept
+    assert _col(fresh, in_topic) == ["a", "b", "c"]
+    run("narrow", ["a"])
+    assert _col(fresh, in_topic) == ["a"] and _col(fresh, "SELECT pmid FROM docs") == ["a", "b", "c"]
+    run("broad", ["a", "b"])
+    db.forget_ingest_state(fresh, "aging")  # what `cora topics --add` does on an edit
+    run("narrow", ["a"])
+    assert _col(fresh, in_topic) == ["a"]
+
+
+def test_the_mechanism_endpoint_can_be_asked_about_the_topic_converge_showed(tmp_path):
+    from fastapi.testclient import TestClient
+
+    from cora.api import create_app
+    conn = db.connect(tmp_path / "x.db")
+    _paper(conn, "r1", "axolotl", "regeneration", "A blastema was formed at the amputation plane. " * 3)
+    conn.commit(); _build(conn, "regeneration"); conn.close()
+    client = TestClient(create_app(tmp_path / "x.db"))
+    assert client.get("/api/graph/mechanism/blastema").status_code == 404
+    assert client.get("/api/graph/mechanism/blastema?topic=regeneration").json()["findings"]
+    assert client.get("/api/graph/mechanism/blastema?topic=nope").status_code == 400
+
+
+def test_a_build_that_fails_part_way_leaves_the_previous_one_intact(fresh):
+    for i in range(10):
+        _paper(fresh, f"p{i}", "naked_mole_rat", text=REPAIR); _paper(fresh, f"c{i}", "mouse", text=REPAIR)
+    fresh.commit()
+    _build(fresh)
+    before = graph.enrichment(fresh, ["aging"])["rows"]["dna_repair"]
+
+    class Dies(graph.LexiconExtractor):
+        n = 0
+        def extract(self, doc, vocab):
+            self.n += 1
+            if self.n > 8:
+                raise RuntimeError("disk full")
+            return super().extract(doc, vocab)
+    with pytest.raises(RuntimeError, match="disk full"):
+        _build(fresh, extractor=Dies())
+    db.log_event(fresh, "setup", {})  # commits whatever is pending, as setup does
+    assert graph.enrichment(fresh, ["aging"])["rows"]["dna_repair"] == before

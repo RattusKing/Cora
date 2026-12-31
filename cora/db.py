@@ -350,6 +350,8 @@ _DOC_SELECT = """SELECT d.*,
 
 
 def upsert_doc(conn: sqlite3.Connection, doc: dict, species_key: str | None, topic_key: str | None = None) -> None:
+    before = conn.execute("SELECT abstract FROM docs WHERE pmid = ?", (doc["pmid"],)).fetchone()
+    reread = before is not None and before["abstract"] != (doc.get("abstract") or "")
     conn.execute(
         """INSERT INTO docs (pmid, title, abstract, journal, pub_year, entrez_date, retrieved_at, snapshot_file, flags, pub_types)
            VALUES (:pmid, :title, :abstract, :journal, :pub_year, :entrez_date, :retrieved_at, :snapshot_file, :flags, :pub_types)
@@ -372,10 +374,14 @@ def upsert_doc(conn: sqlite3.Connection, doc: dict, species_key: str | None, top
         },
     )
     if species_key:
-        conn.execute(
+        reread |= conn.execute(
             "INSERT OR IGNORE INTO doc_species (pmid, species_key) VALUES (?, ?)",
             (doc["pmid"], species_key),
-        )
+        ).rowcount > 0
+    if reread:
+        # Findings are filed per species from the text as it was. With new text or a new
+        # species, the paper would count as read and mentioning nothing.
+        conn.execute("DELETE FROM extraction WHERE pmid = ?", (doc["pmid"],))
     if topic_key:
         conn.execute(
             "INSERT OR IGNORE INTO doc_topic (pmid, topic_key) VALUES (?, ?)",
@@ -766,27 +772,33 @@ def forget_topic(conn: sqlite3.Connection, topic_key: str) -> int:
     return n
 
 
-def release_pair(conn: sqlite3.Connection, topic_key: str, species_key: str, pmids: list[str]) -> None:
+def release_pair(conn: sqlite3.Connection, topic_key: str, species_key: str, pmids: list[str],
+                 keep_text: bool = False) -> None:
     """Withdraw one (topic, species) sample's claim on some papers.
 
     Only that claim is deleted outright. Every other link follows from the claims left: the
     species link while any topic drew the paper for that species, the topic link while any
     species of that topic did, and the paper itself while any species is linked to it.
+
+    `keep_text` is for panel papers: they leave the topic, but a card may cite them and the
+    gate checks its quote against the stored abstract, so the paper and its species stay.
     """
     for i in range(0, len(pmids), 400):
         chunk = pmids[i:i + 400]
         marks = ",".join("?" * len(chunk))
         conn.execute(f"DELETE FROM doc_pair WHERE topic_key = ? AND species_key = ? AND pmid IN ({marks})",
                      [topic_key, species_key, *chunk])
-        conn.execute(
-            f"""DELETE FROM doc_species WHERE species_key = ? AND pmid IN ({marks})
-                AND pmid NOT IN (SELECT pmid FROM doc_pair WHERE species_key = ?)""",
-            [species_key, *chunk, species_key])
         for table in ("doc_topic", "extraction"):
             conn.execute(
                 f"""DELETE FROM {table} WHERE topic_key = ? AND pmid IN ({marks})
                     AND pmid NOT IN (SELECT pmid FROM doc_pair WHERE topic_key = ?)""",
                 [topic_key, *chunk, topic_key])
+        if keep_text:
+            continue
+        conn.execute(
+            f"""DELETE FROM doc_species WHERE species_key = ? AND pmid IN ({marks})
+                AND pmid NOT IN (SELECT pmid FROM doc_pair WHERE species_key = ?)""",
+            [species_key, *chunk, species_key])
         # Findings are per species, so a paper that stays for another species must still
         # lose the ones filed under this one.
         conn.execute(

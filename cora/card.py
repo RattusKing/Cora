@@ -195,6 +195,8 @@ def _enrichment_phrase(e: dict) -> str:
     """
     names = ", ".join(e.get("control_names") or e.get("controls") or [])
     if e["enrichment"] is None:
+        if e.get("direction") == "too_few":
+            return f"mentioned in too few papers to compare with {names}"
         return f"not mentioned in {names} either, so there is no rate to compare"
     if e["bound"] in ("at least", "at most"):
         size = f"{e['bound']} {e['enrichment']:g}x"

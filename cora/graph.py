@@ -358,55 +358,62 @@ def build(
     # findings of the OTHER topics that paper belongs to (the naked mole-rat is in three).
     # An empty scope deletes nothing: "no papers to rebuild" is not "rebuild everything",
     # and reading it that way wiped the whole table when a topic had not been ingested yet.
-    pmids = [d["pmid"] for d in docs]
-    if scope_vocab:
-        for i in range(0, len(pmids), 200):
-            chunk = pmids[i : i + 200]
-            conn.execute(
-                f"""DELETE FROM findings WHERE extractor = ?
-                     AND pmid IN ({','.join('?' * len(chunk))})
-                     AND mechanism IN ({','.join('?' * len(scope_vocab))})""",
-                [extractor.name, *chunk, *scope_vocab],
-            )
-            # A model build writes its comparator rows under the lexicon, so it has to clear
-            # those too or two generations of them pile up.
-            ctl_chunk = [x for x in chunk if x in is_control] if lexicon_for_controls else []
-            if ctl_chunk:
+    try:
+        pmids = [d["pmid"] for d in docs]
+        if scope_vocab:
+            for i in range(0, len(pmids), 200):
+                chunk = pmids[i : i + 200]
                 conn.execute(
                     f"""DELETE FROM findings WHERE extractor = ?
-                         AND pmid IN ({','.join('?' * len(ctl_chunk))})
+                         AND pmid IN ({','.join('?' * len(chunk))})
                          AND mechanism IN ({','.join('?' * len(scope_vocab))})""",
-                    [_lexicon.name, *ctl_chunk, *scope_vocab],
+                    [extractor.name, *chunk, *scope_vocab],
                 )
-    stored = dropped = 0
-    by_tier: Counter = Counter()
-    by_mech: Counter = Counter()
-    unknown_types = 0
-    now = db.now_iso()
-    for doc in docs:
-        if doc.get("pub_types") is None:
-            unknown_types += 1
-        # Only the topics in scope: with the delete above narrowed to this run's vocabulary,
-        # the other topics' rows for a shared paper are left alone rather than rewritten, so
-        # a topic again produces findings only in its own vocabulary.
-        doc_topics = [t for t in (doc.get("topics") or tks) if t in tks and t in registry]
-        vocab = topics_mod.mechanisms_for(doc_topics or tks, conn)
-        reader = (_lexicon if lexicon_for_controls and doc["pmid"] in is_control
-                  else extractor)
-        db.record_extraction(conn, doc["pmid"], doc_topics or tks, reader.name)
-        for f in reader.extract(doc, vocab):
-            if check_item(EvidenceItem(pmid=f.pmid, quote=f.quote), {doc["pmid"]: doc}) is not None:
-                dropped += 1
-                continue
-            conn.execute(
-                """INSERT OR IGNORE INTO findings (pmid, species_key, mechanism, hallmarks, tier, direction, evidence_type, quote, extractor, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (f.pmid, f.species_key, f.mechanism, json.dumps(f.hallmarks), f.tier, f.direction, f.evidence_type, f.quote, f.extractor, now),
-            )
-            stored += 1
-            by_tier[f.tier] += 1
-            by_mech[f.mechanism] += 1
-    conn.commit()
+                # A model build writes its comparator rows under the lexicon, so it has to clear
+                # those too or two generations of them pile up.
+                ctl_chunk = [x for x in chunk if x in is_control] if lexicon_for_controls else []
+                if ctl_chunk:
+                    conn.execute(
+                        f"""DELETE FROM findings WHERE extractor = ?
+                             AND pmid IN ({','.join('?' * len(ctl_chunk))})
+                             AND mechanism IN ({','.join('?' * len(scope_vocab))})""",
+                        [_lexicon.name, *ctl_chunk, *scope_vocab],
+                    )
+        stored = dropped = 0
+        by_tier: Counter = Counter()
+        by_mech: Counter = Counter()
+        unknown_types = 0
+        now = db.now_iso()
+        for doc in docs:
+            if doc.get("pub_types") is None:
+                unknown_types += 1
+            # Only the topics in scope: with the delete above narrowed to this run's vocabulary,
+            # the other topics' rows for a shared paper are left alone rather than rewritten, so
+            # a topic again produces findings only in its own vocabulary.
+            doc_topics = [t for t in (doc.get("topics") or tks) if t in tks and t in registry]
+            vocab = topics_mod.mechanisms_for(doc_topics or tks, conn)
+            reader = (_lexicon if lexicon_for_controls and doc["pmid"] in is_control
+                      else extractor)
+            db.record_extraction(conn, doc["pmid"], doc_topics or tks, reader.name)
+            for f in reader.extract(doc, vocab):
+                if check_item(EvidenceItem(pmid=f.pmid, quote=f.quote), {doc["pmid"]: doc}) is not None:
+                    dropped += 1
+                    continue
+                conn.execute(
+                    """INSERT OR IGNORE INTO findings (pmid, species_key, mechanism, hallmarks, tier, direction, evidence_type, quote, extractor, created_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (f.pmid, f.species_key, f.mechanism, json.dumps(f.hallmarks), f.tier, f.direction, f.evidence_type, f.quote, f.extractor, now),
+                )
+                stored += 1
+                by_tier[f.tier] += 1
+                by_mech[f.mechanism] += 1
+        conn.commit()
+    except BaseException:
+        # Half a rebuild is worse than none: the old findings are deleted and the papers not
+        # reached still count as read, so they would report as mentioning nothing. The next
+        # commit on this connection, even a log line, would make that permanent.
+        conn.rollback()
+        raise
     stats = {"extractor": extractor.name, "topics": tks, "docs": len(docs), "docs_without_pub_types": unknown_types, "findings": stored, "dropped_by_gate": dropped, "by_tier": dict(by_tier), "by_mechanism": dict(by_mech.most_common())}
     db.log_event(conn, "graph_build", {k: v for k, v in stats.items() if k != "by_mechanism"})
     log(f"[graph] {extractor.name}: {stored} findings from {len(docs)} docs ({dropped} dropped by the gate)")
@@ -555,7 +562,7 @@ def enrichment(
         m = f["mechanism"]
         if m not in hits or f["tier"] == "tested_negative":
             continue
-        if f["evidence_type"] != "review" and TIER_RANK.get(f["tier"], 0) < min_rank:
+        if TIER_RANK.get(f["tier"], 0) < min_rank:
             continue
         if f["pmid"] in sides["panel"] and f["species_key"] in panel:
             hits[m]["panel"].add(f["pmid"])
@@ -605,6 +612,10 @@ def enrichment(
         else:
             ratio, bound = r_panel / r_ctl, ""
             direction = "over" if r_panel > r_ctl else ("under" if r_panel < r_ctl else "equal")
+        if (bound == "at least" and ratio < 1) or (bound == "at most" and ratio > 1):
+            # One hit in a panel far larger than its comparators gives "at least 0.4x more
+            # common", which says nothing. Too few papers for a ratio, so none is given.
+            ratio, bound, direction = None, "", "too_few"
         raw[m] = stats.fisher_exact(a_, n_panel - a_, b_, n_ctl - b_)
         rows[m] = {
             "mechanism": m,
@@ -923,7 +934,8 @@ def _enrichment_table(es: list[dict], width: int = 96) -> str:
         f"{'mechanism':<22}{'panel%':>8}{'ctl%':>7}{'enrich':>9}{'q':>8}{'species':>9}{'lin':>5}",
     ]
     ranked = sorted((e for e in es if e["enrichment"] is not None), key=lambda e: -e["enrichment"])
-    absent = [e for e in es if e["enrichment"] is None]
+    absent = [e["mechanism"] for e in es if e["direction"] == "absent"]
+    too_few = [e["mechanism"] for e in es if e["direction"] == "too_few"]
 
     def line(e: dict) -> str:
         # Both flags, not either: one species is not convergence however enriched it is, and
@@ -942,13 +954,14 @@ def _enrichment_table(es: list[dict], width: int = 96) -> str:
                 f"{shown:>9}{e['q']:>8.3f}{e['n_species']:>7}/{e['panel_species']:<2}"
                 f"{e['n_lineages']:>4}{flag}")
 
-    out += [line(e) for e in ranked if e["enrichment"] >= 1]
-    under = [line(e) for e in ranked if e["enrichment"] < 1]
+    out += [line(e) for e in ranked if e["direction"] != "under"]
+    under = [line(e) for e in ranked if e["direction"] == "under"]
     if under:
         out += ["--- under-represented: MORE common in ordinary animals than in the panel ---"] + under
     if absent:
-        out.append(f"not mentioned on either side (no rate to compare): "
-                   f"{', '.join(e['mechanism'] for e in absent)}")
+        out.append(f"not mentioned on either side (no rate to compare): {', '.join(absent)}")
+    if too_few:
+        out.append(f"mentioned on one side only, in too few papers for a ratio: {', '.join(too_few)}")
     if any(e["imprecise"] and not e["bound"] for e in ranked):
         out.append("~ = rests on fewer than 5 comparator papers, so the ratio is coarse "
                    "(the q-value still holds)")

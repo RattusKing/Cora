@@ -324,7 +324,7 @@ def create_app(db_path: str | None = None, recheck_runner=None) -> FastAPI:
         return out
 
     @app.get("/api/graph/mechanism/{mechanism}")
-    def get_mechanism(mechanism: str):
+    def get_mechanism(mechanism: str, topic: list[str] | None = Query(default=None)):
         from . import graph
 
         c = conn()
@@ -334,10 +334,15 @@ def create_app(db_path: str | None = None, recheck_runner=None) -> FastAPI:
         # `topics.resolve`, not `enabled_topics() or None`: the setting is absent on a
         # database built by `setup.run(conn)` with no topics, and None selects the one
         # branch with no panel filter - which serves comparator findings with their quotes.
-        rows = graph.mechanism_detail(c, mechanism, topic_keys=topics.resolve(None, c))
+        try:
+            tks = topics.resolve(topic, c)
+        except topics.TopicError as e:
+            c.close()
+            raise HTTPException(status_code=400, detail=str(e))
+        rows = graph.mechanism_detail(c, mechanism, topic_keys=tks)
         c.close()
         if not rows:
-            raise HTTPException(status_code=404, detail=f"no findings for {mechanism}")
+            raise HTTPException(status_code=404, detail=f"no findings for {mechanism} in {', '.join(tks)}")
         return {"mechanism": mechanism, "label": graph.MECHANISMS.get(mechanism, {}).get("label", mechanism), "findings": rows}
 
     @app.post("/api/recheck")

@@ -46,7 +46,7 @@ def ask(
             " run `cora setup` for this topic first?"
         )
     passages = [
-        {"pmid": d["pmid"], "species": d.get("species", []), "title": d.get("title", ""), "abstract": d.get("abstract", "")}
+        {"pmid": d["pmid"], "species": d.get("panel_species", []), "title": d.get("title", ""), "abstract": d.get("abstract", "")}
         for d, _ in hits
     ]
     llm = llm or get_llm()

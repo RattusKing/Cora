@@ -93,6 +93,10 @@ HYPOXIA_TERMS = (
 HIBERNATION_TERMS = (
     f"(hibernat*{TA} OR torpor{TA} OR \"freeze tolerance\"{TA} OR \"freeze-tolerant\"{TA}"
     f" OR estivation{TA} OR aestivation{TA} OR \"metabolic depression\"{TA})"
+    # Cardiology calls oxygen-starved heart muscle "hibernating". That sense was 134 of the
+    # 194 pig papers. Excluded for every species, so both sides are still asked one question.
+    f" NOT (\"hibernating myocardium\"{TA} OR \"hibernating myocardial\"{TA}"
+    f" OR \"myocardial hibernation\"{TA} OR stunning{TA} OR \"short-term hibernation\"{TA})"
 )
 
 
@@ -194,7 +198,10 @@ BUILTIN: dict[str, Topic] = {
             "ground_squirrel", "arctic_ground_squirrel", "bear", "dwarf_lemur", "bats", "wood_frog",
         ),
         controls=("rat", "pig", "dog"),
-        control_note="Non-hibernating mammals asked the same question. The house mouse is "
+        control_note="The weakest of the built-in comparisons. Few people write about "
+                     "hibernation in animals that do not hibernate, so the comparator papers "
+                     "are few and many discuss hibernators or drug-induced states: read these "
+                     "ratios as a lead, not a result. The house mouse is "
                      "deliberately NOT a control here: it enters daily torpor, so it is not a "
                      "clean negative for this trait.",
         mechanisms=(

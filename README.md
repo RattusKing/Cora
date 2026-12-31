@@ -362,33 +362,40 @@ never calls a model, and does four things:
 
 ## What the comparison found
 
-On the aging corpus — 669 panel papers against 1,144 comparator papers (mouse, rat, fruit
+On the aging corpus — 669 panel papers against 1,153 comparator papers (mouse, rat, fruit
 fly), each mechanism counted once per paper, q Benjamini-Hochberg adjusted across all 18.
 The comparator corpus is a seeded random sample drawn from the **whole** matching
-literature (61,549 mouse papers, 40,486 rat, 7,399 fly), not from the most recent slice —
+literature (61,533 mouse papers, 40,222 rat, 7,399 fly), not from the most recent slice —
 see the warning below about what happens otherwise.
 
-| Mechanism | Panel | Comparators | Enrichment | q |
-|---|---|---|---|---|
-| diapause | 2.5% | 0.0% | ≥58× *(one species)* | 0.000 |
-| cancer resistance | 13.6% | 0.6% | **22.2×** | 0.000 |
-| hyaluronan | 3.3% | 0.3% | 12.5× *(one species)* | 0.000 |
-| telomere | 4.8% | 0.9% | 5.5× | 0.000 |
-| metabolic rate | 2.5% | 0.5% | 4.9× | 0.001 |
-| DNA repair | 9.3% | 1.9% | 4.8× | 0.000 |
-| low-oxygen tolerance | 7.3% | 1.7% | 4.4× | 0.000 |
-| epigenetics | 5.4% | 2.6% | 2.1× | 0.008 |
-| stem cells | 10.2% | 5.2% | 2.0× | 0.000 |
+| Mechanism | Panel | Comparators | Enrichment | q | Earlier sample |
+|---|---|---|---|---|---|
+| diapause | 2.5% | 0.0% | ≥59× *(one species)* | 0.000 | ≥58× |
+| cancer resistance | 13.6% | 0.5% | **26×** | 0.000 | 22× |
+| hyaluronan | 3.3% | 0.2% | ~19× *(one species)* | 0.000 | ~13× |
+| telomere | 4.8% | 1.0% | 4.6× | 0.000 | 5.5× |
+| low-oxygen tolerance | 7.3% | 1.7% | 4.2× | 0.000 | 4.4× |
+| metabolic rate | 2.5% | 0.7% | 3.7× | 0.005 | 4.9× |
+| DNA repair | 9.3% | 3.1% | 3.0× | 0.000 | 4.8× |
+| epigenetics | 5.4% | 2.6% | 2.1× | 0.005 | 2.1× |
+| stem cells | 10.2% | 5.7% | 1.8× | 0.002 | 2.0× |
 
-Nine of eighteen mechanisms show no difference after correction, **including the four
-most-cited hallmarks of aging**: oxidative stress (1.05×), mitochondria (1.10×),
-proteostasis (1.24×) and inflammation (0.78×) appear at essentially the same rate in
-long-lived animals as in mice, rats and flies. **No mechanism is significantly depleted.**
+**Trust the ranking of what is and is not enriched; do not quote the sizes.** The last column
+is the same measurement on a different random sample: the mouse and rat papers were redrawn
+almost completely (11 and 33 in common out of roughly 390 each), which was not planned as a
+replication but works as one. The same nine mechanisms were significant both times and none
+crossed over. The sizes moved by as much as half.
 
-Cancer resistance is the one strong, broad result: 22× more common, across four species
-in three lineages. Diapause and hyaluronan are more enriched still but come from **one
-species each** (killifish, naked mole-rat), so the report flags them — enrichment is not
-convergence, and the two are shown side by side.
+For the other nine no difference survives correction, **including the four most-cited
+hallmarks of aging**: oxidative stress (0.93×), mitochondria (1.11×), proteostasis (1.23×)
+and inflammation (0.75×, q 0.069). **No mechanism is significantly depleted.**
+
+Cancer resistance is the one strong, broad result: across four species in three lineages.
+Diapause and hyaluronan come from **one species each** (killifish, naked mole-rat), so the
+report flags them — enrichment is not convergence, and the two are shown side by side.
+
+A rate is the share of papers the extractor has **read**, so a database from before this
+feature needs `cora graph build` once, and the report says so instead of guessing.
 
 ### A worked example of why the comparator sample matters
 
@@ -410,8 +417,15 @@ the panel. Sampling from the full date-partitioned universe erases all five:
 | nutrient sensing | 0.54×, q 0.000 | 0.80×, q 0.260 |
 | extracellular matrix | 0.56×, q 0.000 | 0.92×, q 0.796 |
 
-The enrichments held, though their sizes moved (cancer resistance 26.6× → 22.2×,
-hyaluronan 38.5× → 12.5×, DNA repair 2.9× → 4.8×).
+The enrichments held. (The right-hand column is from the first full-universe sample; the
+table above is from the second.)
+
+**Who is in the comparator corpus matters as much as how it is sampled.** Searching `rats`
+also finds mole-rats, `dogs` finds prairie dogs, and `hibernat*` finds "hibernating
+myocardium", a heart condition that made up 134 of the 194 pig papers in the hibernation
+topic. Those are now excluded. Hibernation is still the weakest of the five comparisons,
+because few people write about hibernation in animals that do not hibernate: only 28 pig
+papers remain, and the report says to read that topic's ratios as a lead, not a result.
 
 What this still cannot settle: the comparator corpus is a sample of 400 per species, so a
 rate near 0.5% rests on a handful of papers and the report marks those ratios as coarse;

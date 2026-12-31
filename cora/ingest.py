@@ -71,7 +71,8 @@ def _esearch_once(term: str, retmax: int, lo: int | None = None,
     raw = _get(f"{config.EUTILS_BASE}/esearch.fcgi?" + _params(params))
     time.sleep(config.EUTILS_SLEEP)
     try:
-        res = json.loads(raw).get("esearchresult", {})
+        reply = json.loads(raw)
+        res = reply.get("esearchresult") or {}
     except json.JSONDecodeError as e:
         # PubMed returns its errors as JSON with a raw newline inside the string, which
         # does not parse. This RAISES rather than treating the window as empty: a silently
@@ -83,9 +84,11 @@ def _esearch_once(term: str, retmax: int, lo: int | None = None,
     if res.get("ERROR"):
         raise RuntimeError(f"PubMed rejected the query: {str(res['ERROR'])[:200]}")
     try:
-        count = int(res.get("count") or 0)
-    except (TypeError, ValueError):
-        count = 0
+        count = int(res["count"])
+    except (KeyError, TypeError, ValueError):
+        # "API rate limit exceeded" arrives as a 200 with no count. Read as zero, it recorded
+        # the pair as fetched and empty, or dropped one span of years from the sample.
+        raise RuntimeError(f"PubMed gave no result count: {str(reply)[:200]}") from None
     return count, list(res.get("idlist", []))
 
 
@@ -140,6 +143,11 @@ def esearch_all(term: str, log=lambda *a: None) -> tuple[list[str], int, int]:
             unreachable += count - len(got)
     log(f"  collected {len(out)} of {total} PMIDs in {windows} date windows"
         + (f"; {unreachable} not reachable through the API" if unreachable else ""))
+    # A few papers can be added between the first request and the last. More than that means
+    # a window came back short, and a sample missing some years is a biased one.
+    if total - len(out) - unreachable > max(20, total // 200):
+        raise RuntimeError(f"PubMed returned {len(out)} of {total} papers across the date "
+                           "windows; not sampling from an incomplete set - try again")
     return sorted(out), total, unreachable
 
 
@@ -320,7 +328,14 @@ def ingest_species(
     for d in docs:
         db.upsert_doc(conn, d, species.key, topic_key=topic.key)
     conn.commit()
-    if sample is not None and docs:
+    previous = conn.execute("SELECT query FROM ingest_state WHERE topic_key = ? AND species_key = ?",
+                            (topic.key, species.key)).fetchone()
+    # No recorded query means `cora topics --add` cleared it because the terms were edited
+    # (or a first fetch, which has nothing to release). A capped search cannot say what the
+    # new terms exclude, so it releases nothing.
+    requeried = (previous is None or (previous["query"] != term and
+                                      not previous["query"].startswith("(migrated"))) and len(pmids) < retmax
+    if docs and (sample is not None or requeried):
         # Re-sampling REPLACES the previous sample. `recheck` sends the user here precisely
         # to stop a comparator corpus growing without bound, but an upsert-only ingest left
         # both draws in place: the seeded sample indexes into the id list, so a universe
@@ -336,8 +351,9 @@ def ingest_species(
             "SELECT pmid FROM doc_pair WHERE topic_key = ? AND species_key = ?",
             (topic.key, species.key)).fetchall() if r["pmid"] not in keep]
         if gone:
-            db.release_pair(conn, topic.key, species.key, gone)
-            log(f"[{tag}] replaced the previous sample: {len(gone)} papers dropped")
+            db.release_pair(conn, topic.key, species.key, gone, keep_text=not species.control)
+            log(f"[{tag}] {len(gone)} papers from the previous "
+                f"{'sample' if sample is not None else 'search terms'} no longer count here")
     db.record_ingest(conn, topic.key, species.key, term, len(pmids), len(docs))
     return {
         "topic": topic.key, "species": species.key, "query": term, "pmids": pmids,
