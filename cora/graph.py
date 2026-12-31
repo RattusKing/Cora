@@ -607,9 +607,42 @@ def enrichment(
     # whether they carry one from this topic's vocabulary. A narrow topic - which is what
     # `cora topics --add` produces - can legitimately have comparators that never mention
     # its one mechanism, and that is a real lower-bound enrichment, not a stale graph.
-    extracted = bool(conn.execute(
-        f"SELECT 1 FROM findings WHERE extractor = ? AND species_key IN "
-        f"({','.join('?' * len(ctl))}) LIMIT 1", [extractor] + sorted(ctl)).fetchone())
+    def _extracted(species_keys: set[str], any_extractor: bool = False) -> bool:
+        """Any finding from this extractor, on these species, WITHIN the topics in scope.
+
+        Topic scope matters: the rates come from a topic-scoped load, and mouse and rat
+        are comparators in four topics, so one aging finding would otherwise vouch for a
+        hibernation corpus nobody had extracted - and fabricate its enrichment.
+        """
+        keys = sorted(species_keys)
+        where = "extractor IS NOT NULL" if any_extractor else "extractor = ?"
+        args = ([] if any_extractor else [extractor]) + [*keys, *tks]
+        return bool(conn.execute(
+            f"""SELECT 1 FROM findings WHERE {where}
+                 AND species_key IN ({','.join('?' * len(keys))})
+                 AND pmid IN (SELECT pmid FROM doc_topic
+                              WHERE topic_key IN ({','.join('?' * len(tks))})) LIMIT 1""",
+            args).fetchone())
+
+    # The panel side, checked the same way. `build` writes comparator findings under the
+    # lexicon even during a model build, so a panel read only by the model has zero
+    # lexicon rows against real comparator counts - which reports every mechanism as MORE
+    # common in ordinary animals, the headline statistic with its sign flipped.
+    if (not any(r["panel_papers_with"] for r in rows.values())
+            and not _extracted(set(panel))
+            and _extracted(set(panel), any_extractor=True)):
+        # Narrowly the instrument mismatch, not an absent panel: the panel carries findings
+        # here, just from a DIFFERENT extractor. A panel with no findings at all is left
+        # alone, because "absent from the panel" is a real result this reports as an upper
+        # bound. The mismatch is not: `build` writes comparator findings under the lexicon
+        # even during a model build, so a model-only panel reads as zero against real
+        # comparator rates and flips every mechanism to "MORE common in ordinary animals".
+        return _not_compared(
+            f"the panel's findings in this topic come from another extractor, not "
+            f"'{extractor}', so its rate would read as zero against real comparator rates "
+            f"and every mechanism would report as MORE common in ordinary animals - run "
+            f"`cora graph build` so both sides are read by the same instrument")
+    extracted = _extracted(ctl)
     if not any(r["control_papers_with"] for r in rows.values()) and not extracted:
         # Every comparator rate zero is a pipeline failure, not a discovery: comparator
         # papers are stored but carry no findings, so the graph was built before they
@@ -776,10 +809,19 @@ def converge(
     # above promised every row has the same shape.
     template = {k: None for k in (
         "mechanism", "label", "direction_consistency", "p_perm", "lineage_proxy")}
+    # Set explicitly, not by coercing rows[0]: `direction` is a {"up": n, "down": n} count
+    # that coercion flattened to {}, and with no rows at all both keys vanished - so
+    # `r["direction"]["up"]` raised on exactly the rows the comment promises are uniform.
     if rows:
         template.update({k: ([] if isinstance(v, list) else {} if isinstance(v, dict)
                              else 0 if isinstance(v, int) and not isinstance(v, bool) else None)
                          for k, v in rows[0].items()})
+    template.update({
+        # After the coercion, which flattened `direction` ({"up": n, "down": n}) to {} and,
+        # with no rows at all, dropped both keys - so `r["direction"]["up"]` raised on
+        # exactly the rows the comment below promises are uniformly shaped.
+        "direction": {"up": 0, "down": 0, "none": 0}, "perms": 0,
+    })
     template.update({
         "species": {}, "supporting_species": [], "n_species": 0, "lineages": [],
         "n_lineages": 0, "panel_lineages": len({_lineage(sp, rank) for sp in panel}),
@@ -1006,7 +1048,7 @@ def _render_enrichment_one(rows: list[dict], width: int = 96) -> str:
     if absent:
         out.append(f"not mentioned on either side (no rate to compare): "
                    f"{', '.join(r['mechanism'] for r in absent)}")
-    if any(r["enrichment"].get("imprecise") and r["enrichment"]["bound"] != "at least"
+    if any(r["enrichment"].get("imprecise") and not r["enrichment"]["bound"]
            for r in measured):
         out.append("~ = rests on fewer than 5 comparator papers, so the ratio is coarse "
                    "(the q-value still holds)")

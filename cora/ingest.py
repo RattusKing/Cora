@@ -342,14 +342,25 @@ def ingest_species(
             # especially: four aging papers are naked-mole-rat/mouse comparisons, and
             # dropping their `aging` row for the mouse redraw would take a genuine PANEL
             # paper out of every topic-scoped path while leaving it in `docs`.
+            # The species link goes first and unconditionally: this paper is no longer in
+            # THIS species' sample, whatever else claims it. Guarding it with "still in
+            # some topic" deadlocked against the topic delete below - a paper matching two
+            # comparators of one topic (mouse and rat both match any paper naming mice and
+            # rats) kept its link for ever, so every redraw left residue and n_ctl, the
+            # denominator under every published rate, drifted upward.
+            conn.execute(
+                f"DELETE FROM doc_species WHERE species_key = ? AND pmid IN ({marks})",
+                [species.key] + gone)
+            # The topic link goes only when no species of that topic still claims the
+            # paper: four aging papers are naked-mole-rat/mouse comparisons, and dropping
+            # their `aging` row for the mouse redraw would take a genuine PANEL paper out
+            # of every topic-scoped path while leaving it in `docs`.
+            topic_species = sorted(set(topic.all_species))
             conn.execute(
                 f"""DELETE FROM doc_topic WHERE topic_key = ? AND pmid IN ({marks})
-                    AND pmid NOT IN (SELECT pmid FROM doc_species WHERE species_key != ?)""",
-                [topic.key] + gone + [species.key])
-            conn.execute(
-                f"""DELETE FROM doc_species WHERE species_key = ? AND pmid IN ({marks})
-                    AND pmid NOT IN (SELECT pmid FROM doc_topic)""",
-                [species.key] + gone)
+                    AND pmid NOT IN (SELECT pmid FROM doc_species
+                                     WHERE species_key IN ({','.join('?' * len(topic_species))}))""",
+                [topic.key] + gone + topic_species)
             for table in ("findings", "fulltext_section", "fulltext", "docs"):
                 conn.execute(
                     f"DELETE FROM {table} WHERE pmid IN ({marks}) "

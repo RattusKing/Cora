@@ -1115,3 +1115,113 @@ def test_absent_from_the_panel_is_an_upper_bound_not_zero(fresh):
 
     from cora.card import _enrichment_phrase
     assert _enrichment_phrase(row).startswith("at most ")
+
+
+# --- what a tenth review pass found ---------------------------------------------------
+
+def test_one_topics_findings_do_not_vouch_for_another_topics_corpus(fresh):
+    """The staleness guard asked whether the comparators carry a finding ANYWHERE, while
+    the rates are topic-scoped - and mouse and rat are comparators in four topics, so a
+    single aging finding vouched for an unextracted hibernation corpus and fabricated its
+    enrichment outright: the exact false result the guard exists to stop."""
+    _seed(fresh, panel_hits=5, control_hits=5)  # aging, extracted on both sides
+    # One rat finding under aging - rat is a comparator of aging AND of hibernation.
+    fresh.execute(
+        """INSERT OR IGNORE INTO findings (pmid, species_key, mechanism, hallmarks, tier,
+           direction, evidence_type, quote, extractor, created_at)
+           VALUES ('c0','rat','dna_repair','[]','association','up','primary','q','lexicon-v1',?)""",
+        (db.now_iso(),),
+    )
+    # A hibernation corpus that was ingested but never extracted.
+    for i in range(20):
+        db.upsert_doc(fresh, {"pmid": f"h{i}", "title": "t", "abstract": "a" * 80,
+                              "journal": "J", "pub_year": 2020, "pub_types": [], "mesh": [],
+                              "doi": "", "entrez_date": "", "flags": [], "retrieved_at": "",
+                              "snapshot_file": ""}, "arctic_ground_squirrel", "hibernation")
+    for i in range(30):
+        db.upsert_doc(fresh, {"pmid": f"hc{i}", "title": "t", "abstract": "a" * 80,
+                              "journal": "J", "pub_year": 2020, "pub_types": [], "mesh": [],
+                              "doi": "", "entrez_date": "", "flags": [], "retrieved_at": "",
+                              "snapshot_file": ""}, "rat", "hibernation")
+    for i in range(8):  # panel findings exist, comparator findings do not
+        fresh.execute(
+            """INSERT OR IGNORE INTO findings (pmid, species_key, mechanism, hallmarks, tier,
+               direction, evidence_type, quote, extractor, created_at)
+               VALUES (?,'arctic_ground_squirrel','torpor','[]','association','up','primary',
+                       'q','lexicon-v1',?)""",
+            (f"h{i}", db.now_iso()),
+        )
+    fresh.commit()
+    out = graph.enrichment(fresh, ["hibernation"])
+    assert out["rows"] == {}, f"fabricated: {out['rows'].get('torpor')}"
+    assert "graph build" in out["unavailable"]
+
+
+def test_a_panel_read_by_another_instrument_is_not_reported_as_depletion(fresh):
+    """`build` writes comparator findings under the lexicon even during a model build, so
+    a panel read only by the model has zero lexicon rows against real comparator counts -
+    reporting every mechanism as MORE common in ordinary animals, the headline statistic
+    with its sign flipped."""
+    _seed(fresh, panel_hits=0, control_hits=10)
+    for i in range(30):  # the panel IS extracted, by another instrument
+        fresh.execute(
+            """INSERT OR IGNORE INTO findings (pmid, species_key, mechanism, hallmarks, tier,
+               direction, evidence_type, quote, extractor, created_at)
+               VALUES (?,'naked_mole_rat','dna_repair','[]','association','up','primary','q',
+                       'anthropic-claude-opus-5',?)""",
+            (f"p{i}", db.now_iso()),
+        )
+    fresh.commit()
+    out = graph.enrichment(fresh, ["aging"])
+    assert out["rows"] == {}, f"sign-flipped: {out['rows'].get('dna_repair')}"
+    assert "another extractor" in out["unavailable"]
+
+    # But a panel that genuinely never mentions it is still reported, as an upper bound.
+    fresh.execute("DELETE FROM findings WHERE extractor LIKE 'anthropic%'")
+    fresh.commit()
+    row = graph.enrichment(fresh, ["aging"])["rows"]["dna_repair"]
+    assert row["bound"] == "at most"
+
+
+def test_a_redraw_leaves_no_residue_when_two_comparators_match_one_paper(fresh):
+    """Mouse and rat queries both match any paper naming mice and rats. The species delete
+    was guarded by "still in some topic" and deadlocked against the topic delete, so such
+    a paper kept its link for ever - and n_ctl, the denominator under every published rate,
+    drifted upward with each redraw."""
+    from cora import topics as topics_mod
+
+    for pmid, sp in (("both", "mouse"), ("both", "rat"),
+                     ("comp", "naked_mole_rat"), ("comp", "mouse")):
+        db.upsert_doc(fresh, {"pmid": pmid, "title": "t", "abstract": "a" * 80, "journal": "J",
+                              "pub_year": 2020, "pub_types": [], "mesh": [], "doi": "",
+                              "entrez_date": "", "flags": [], "retrieved_at": "",
+                              "snapshot_file": ""}, sp, "aging")
+    fresh.commit()
+    topic = topics_mod.get("aging", fresh)
+    gone, marks = ["both", "comp"], "?,?"
+    ts = sorted(set(topic.all_species))
+    fresh.execute(f"DELETE FROM doc_species WHERE species_key = ? AND pmid IN ({marks})",
+                  ["mouse"] + gone)
+    fresh.execute(
+        f"""DELETE FROM doc_topic WHERE topic_key = ? AND pmid IN ({marks})
+            AND pmid NOT IN (SELECT pmid FROM doc_species
+                             WHERE species_key IN ({','.join('?' * len(ts))}))""",
+        ["aging"] + gone + ts)
+    fresh.commit()
+    assert not [r[0] for r in fresh.execute(
+        "SELECT pmid FROM doc_species WHERE species_key = 'mouse'")], "mouse residue"
+    # The other comparator keeps its own claim, and both papers keep the topic that still
+    # has a species claiming them.
+    assert [r[0] for r in fresh.execute(
+        "SELECT pmid FROM doc_species WHERE species_key = 'rat'")] == ["both"]
+    assert sorted(r[0] for r in fresh.execute(
+        "SELECT pmid FROM doc_topic WHERE topic_key = 'aging'")) == ["both", "comp"]
+
+
+def test_every_row_has_a_usable_direction_and_perms(fresh):
+    """Coercing rows[0] flattened `direction` to {} and, with no rows at all, dropped both
+    keys - so `r["direction"]["up"]` raised on the rows promised to be uniform."""
+    _seed(fresh, panel_hits=0, control_hits=20, n_panel=50, n_ctl=100)
+    for row in graph.converge(fresh, topic_keys=["aging"]):
+        assert isinstance(row["direction"], dict) and "up" in row["direction"]
+        assert isinstance(row["perms"], int)

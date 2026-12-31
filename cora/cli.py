@@ -667,7 +667,7 @@ def _add_topic(conn, args):
             key = input("key (lowercase, e.g. venom_analgesia): ").strip()
             name = input("name (e.g. Venom-derived painkillers): ").strip()
             question = input("one-line question: ").strip()
-            print(f"\nknown panel species: {', '.join(config.PANEL_SPECIES)}")
+            print(f"\nknown panel species: {', '.join(k for k in config.SPECIES if k not in config.CONTROL_SPECIES)}")
             species = [s for s in input("species (space-separated keys): ").replace(",", " ").split() if s]
             print(f"\nknown mechanisms: {', '.join(_graph_mechanisms())}")
             mechs = [m for m in input("mechanisms (space-separated keys): ").replace(",", " ").split() if m]
