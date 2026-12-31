@@ -129,8 +129,14 @@ def create_app(db_path: str | None = None, recheck_runner=None) -> FastAPI:
                 "builtin": t.builtin, "note": t.note, "species": list(t.species),
                 "mechanisms": list(t.mechanisms), "lineage_rank": t.lineage_rank,
                 "trait_source": t.trait_source, "docs": counts.get(k, 0),
-                "ingested_pairs": sum(1 for p in topics.pairs([k], None, c) if p in have),
-                "n_pairs": len(t.species), "enabled": k in enabled,
+                # Panel pairs only, on both sides: counting comparator pairs in the
+                # numerator made a part-ingested topic read 11 of 8, and the web badge
+                # that warns about missing panel species then stopped firing.
+                "ingested_pairs": sum(1 for p in topics.pairs([k], None, c, controls=False) if p in have),
+                "n_pairs": len(t.species),
+                "ingested_comparator_pairs": sum(
+                    1 for p in topics.pairs([k], None, c) if p in have and p[1] in config.CONTROL_SPECIES),
+                "n_comparator_pairs": len(t.controls), "enabled": k in enabled,
             }
             for k, t in registry.items()
         ]
@@ -321,7 +327,10 @@ def create_app(db_path: str | None = None, recheck_runner=None) -> FastAPI:
         from . import graph
 
         c = conn()
-        rows = graph.mechanism_detail(c, mechanism)
+        # Topic-scoped deliberately: that is the only branch that limits findings to the
+        # panel, and without it this endpoint serves comparator findings - with their
+        # verbatim quotes - to a caller that may put them on a card.
+        rows = graph.mechanism_detail(c, mechanism, topic_keys=db.enabled_topics(c) or None)
         c.close()
         if not rows:
             raise HTTPException(status_code=404, detail=f"no findings for {mechanism}")

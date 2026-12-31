@@ -480,8 +480,15 @@ def _print_comparators(conn, tks: list[str]) -> None:
         print(f"  {sp.name:<16}{counts[key]:>6} papers  {sp.control_reason}")
     missing = [k for k in ctl if not counts[k]]
     if missing:
+        # Paired with a topic that actually lists it: `--topic aging --species pig` yields
+        # no pairs at all and exits having done nothing, which reads as success.
+        owner = {}
+        for tk in tks:
+            for c in topics_mod.get(tk, conn).controls:
+                owner.setdefault(c, tk)
+        first = missing[0]
         print(f"  not fetched yet: {', '.join(missing)} - run "
-              f"`cora ingest --topic {tks[0]} --species {missing[0]}`")
+              f"`cora ingest --topic {owner.get(first, tks[0])} --species {first}`")
 
 
 def cmd_graph(args):

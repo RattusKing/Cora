@@ -81,9 +81,12 @@ def run(
         else:
             log(f"[setup] ingesting {len(todo)} topic/species pairs from PubMed")
             try:
-                before = db.count_docs(conn)
+                # Counted with comparators: an existing install re-running setup after
+                # comparators were added has exactly those pairs to do, and the panel-only
+                # count would report "0 new abstracts" after storing about 1,200.
+                before = db.count_docs(conn, include_controls=True)
                 ingest.ingest_all(conn, log=log, search_fn=search_fn, fetch_fn=fetch_fn, pairs=todo)
-                added = db.count_docs(conn) - before
+                added = db.count_docs(conn, include_controls=True) - before
                 res.add("ingest", "ok", f"{added} new unique abstracts for {len(todo)} topic/species pairs")
             except Exception as e:  # network, NCBI outage
                 res.add("ingest", "failed", f"{type(e).__name__}: {e}")

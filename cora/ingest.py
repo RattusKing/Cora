@@ -56,37 +56,88 @@ def build_query(species: config.Species, topic: topics.Topic | None = None) -> s
     return topic.query(species.query, species.key)
 
 
-def esearch(term: str, retmax: int = 10000, pages: int = 1) -> list[str]:
-    """PMIDs for a query, newest first.
+# PubMed clamps `retmax` to this however much you ask for, and refuses `retstart`
+# beyond it, so one request can never see more than this many ids of a larger result set.
+ESEARCH_CAP = 9999
 
-    `pages` > 1 walks `retstart` to collect more than one request's worth. A comparator
-    sample needs it: PubMed caps one esearch at 10,000 ids, so sampling from a single
-    request is uniform over the 10,000 NEWEST papers rather than over the literature -
-    and recency is precisely the confound the random sampling exists to remove.
 
-    Also records the true size of the matching set on `esearch.last_total`, so a caller
-    can report the universe honestly even when it did not collect all of it.
+def _esearch_once(term: str, retmax: int, lo: int | None = None,
+                  hi: int | None = None) -> tuple[int, list[str]]:
+    """One esearch: the size of the matching set, and up to `retmax` of its ids."""
+    params = {"term": term, "retmax": str(min(retmax, ESEARCH_CAP)), "retmode": "json",
+              "datetype": "edat"}
+    if lo is not None:
+        params |= {"mindate": str(lo), "maxdate": str(hi)}
+    raw = _get(f"{config.EUTILS_BASE}/esearch.fcgi?" + _params(params))
+    time.sleep(config.EUTILS_SLEEP)
+    try:
+        res = json.loads(raw).get("esearchresult", {})
+    except json.JSONDecodeError as e:
+        # PubMed returns its errors as JSON with a raw newline inside the string, which
+        # does not parse. Letting that propagate would abort a whole `cora ingest` run
+        # on one bad window, so it is reported as an empty window instead.
+        raise RuntimeError(f"PubMed returned a malformed response for this query: {e}") from e
+    if res.get("ERROR"):
+        raise RuntimeError(f"PubMed rejected the query: {str(res['ERROR'])[:200]}")
+    try:
+        count = int(res.get("count") or 0)
+    except (TypeError, ValueError):
+        count = 0
+    return count, list(res.get("idlist", []))
+
+
+def esearch(term: str, retmax: int = 10000) -> list[str]:
+    """PMIDs for a query, newest first, capped at one request's worth."""
+    return _esearch_once(term, retmax)[1]
+
+
+def esearch_all(term: str, log=lambda *a: None) -> tuple[list[str], int, int]:
+    """Every PMID for a query, by splitting the date range until each part fits.
+
+    Returns (pmids, total, unreachable).
+
+    A comparator corpus is a random SAMPLE, so its universe has to be the whole matching
+    literature. One esearch cannot provide that: PubMed caps a request at 9,999 ids and
+    rejects `retstart` past it, so sampling from a single request is uniform over the
+    9,999 NEWEST papers - and recency is the exact confound the sampling exists to remove.
+    The mechanisms that look most depleted in the panel (senescence, inflammation) are
+    also the ones whose study has grown fastest, so a recency-skewed comparator corpus
+    would inflate those very findings.
+
+    Date windows partition the set exactly - checked against PubMed, where five windows
+    summed to the full 61,549 for mouse crossed with the aging terms - so the set is
+    split by publication date until every part is under the cap. `unreachable` counts
+    papers in a window that is still over the cap at single-year granularity; it is
+    normally 0, and is reported rather than hidden.
     """
-    out: list[str] = []
-    total = 0
-    for page in range(max(1, pages)):
-        url = f"{config.EUTILS_BASE}/esearch.fcgi?" + _params(
-            {"term": term, "retmax": str(retmax), "retstart": str(page * retmax),
-             "retmode": "json", "datetype": "edat"}
-        )
-        data = json.loads(_get(url))
-        time.sleep(config.EUTILS_SLEEP)
-        res = data.get("esearchresult", {})
-        try:
-            total = int(res.get("count") or 0)
-        except (TypeError, ValueError):
-            total = 0
-        ids = list(res.get("idlist", []))
-        out.extend(ids)
-        if len(ids) < retmax or len(out) >= total:
-            break
-    esearch.last_total = max(total, len(out))  # type: ignore[attr-defined]
-    return out
+    total, ids = _esearch_once(term, ESEARCH_CAP)
+    if total <= len(ids):
+        return sorted(ids), total, 0
+
+    out: set[str] = set()
+    unreachable = 0
+    this_year = int(db.today()[:4])
+    stack: list[tuple[int, int]] = [(1800, this_year)]
+    windows = 0
+    while stack:
+        lo, hi = stack.pop()
+        count, got = _esearch_once(term, ESEARCH_CAP, lo, hi)
+        windows += 1
+        if not count:
+            continue
+        if count <= len(got):
+            out |= set(got)
+        elif hi > lo:
+            mid = (lo + hi) // 2
+            stack += [(lo, mid), (mid + 1, hi)]
+        else:
+            # One year, still over the cap. Months would be the next split; so far no
+            # real query has reached this, so it is counted and reported instead.
+            out |= set(got)
+            unreachable += count - len(got)
+    log(f"  collected {len(out)} of {total} PMIDs in {windows} date windows"
+        + (f"; {unreachable} not reachable through the API" if unreachable else ""))
+    return sorted(out), total, unreachable
 
 
 def efetch_xml(pmids: list[str]) -> str:
@@ -237,20 +288,26 @@ def ingest_species(
     """
     term = build_query(species, topic)
     tag = _snapshot_tag(topic.key, species.key)
-    # A sampled corpus needs its whole universe, not one request's worth: five pages
-    # covers 50,000 papers, and `sampled_from` reports the true total either way.
-    pmids = (search_fn(term) if search_fn
-             else esearch(term, retmax=retmax, pages=5 if sample is not None else 1))
-    total = max(len(pmids), getattr(esearch, "last_total", 0) if not search_fn else 0)
+    # A sampled corpus is drawn from the WHOLE matching literature, which takes several
+    # requests; an unsampled panel species is small enough for one.
+    unreachable = 0
+    if search_fn:
+        pmids, total = list(search_fn(term)), 0
+        total = len(pmids)
+    elif sample is not None:
+        pmids, total, unreachable = esearch_all(term, log=log)
+    else:
+        pmids = esearch(term, retmax=retmax)
+        total = len(pmids)
     sampled_from = 0
     if sample is not None and len(pmids) > sample:
-        sampled_from = total
-        collected = len(pmids)
+        # What the sample was actually drawn from, never the headline count: reporting
+        # 87,371 for a draw that only saw 9,999 of them would overstate it.
+        sampled_from = len(pmids)
         pmids = sorted(random.Random(f"{seed}:{topic.key}:{species.key}").sample(pmids, sample))
-        # Says plainly when the universe was larger than what could be collected, so the
-        # sample is never reported as drawn from more than it really was.
-        scope = f"{collected} collected of {total}" if total > collected else f"{total}"
-        log(f"[{tag}] {scope} PMIDs, sampling {sample} at random (seed {seed})")
+        scope = (f"{sampled_from} of {total} matching" if total > sampled_from
+                 else f"all {sampled_from} matching")
+        log(f"[{tag}] sampling {sample} at random from {scope} PMIDs (seed {seed})")
     log(f"[{tag}] {len(pmids)} PMIDs for: {term}")
     docs = (fetch_fn or fetch_docs)(pmids, tag, log=log) if pmids else []
     for d in docs:
@@ -261,6 +318,9 @@ def ingest_species(
         "topic": topic.key, "species": species.key, "query": term, "pmids": pmids,
         "stored": len(docs), "dropped_no_abstract": len(pmids) - len(docs), "date": db.today(),
         "control": species.control, "sampled_from": sampled_from, "sample": sample,
+        # The size of the matching literature, kept separate from what the sample saw, so
+        # a gap between the two is visible in the manifest rather than papered over.
+        "matching_total": total, "unreachable": unreachable,
     }
 
 

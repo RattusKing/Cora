@@ -116,8 +116,12 @@ def corpus_status(conn) -> dict:
                 "status": registry[k].status,
                 "abstracts": by_topic.get(k, 0),
                 "species": list(registry[k].species),
-                "ingested_pairs": sum(1 for p in topics.pairs([k], None, conn) if p in have),
+                # Panel pairs on both sides, so a part-ingested topic cannot read 11 of 8.
+                "ingested_pairs": sum(1 for p in topics.pairs([k], None, conn, controls=False) if p in have),
                 "total_pairs": len(registry[k].species),
+                "comparators": list(registry[k].controls),
+                "ingested_comparator_pairs": sum(
+                    1 for p in topics.pairs([k], None, conn) if p in have and p[1] in config.CONTROL_SPECIES),
             }
             for k in tks
         ],

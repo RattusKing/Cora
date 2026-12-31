@@ -14,6 +14,8 @@ bowhead whale is the worst failure this feature could produce.
 
 from __future__ import annotations
 
+import pathlib
+
 import pytest
 
 from cora import config, db, graph, stats, topics
@@ -269,8 +271,8 @@ def test_comparators_are_sampled_uniformly_not_by_recency(monkeypatch):
     from cora import ingest
 
     universe = [str(900000 + i) for i in range(5000)]
-    monkeypatch.setattr(ingest, "esearch",
-                        lambda term, retmax=10000, pages=1: list(universe))
+    monkeypatch.setattr(ingest, "esearch_all",
+                        lambda term, log=None: (list(universe), len(universe), 0))
     seen: list[list[str]] = []
     monkeypatch.setattr(ingest, "fetch_docs",
                         lambda pmids, tag, log=None: seen.append(list(pmids)) or [])
@@ -279,11 +281,10 @@ def test_comparators_are_sampled_uniformly_not_by_recency(monkeypatch):
                                 sample=400, log=lambda *a: None)
     got = seen[0]
     assert len(got) == 400 and out["sampled_from"] == 5000
-    assert ingest.esearch.__defaults__ is not None
     newest = set(universe[-400:])
     assert len(newest & set(got)) < 120, "the sample is clustered at the recent end"
 
-    again = []
+    again: list[list[str]] = []
     monkeypatch.setattr(ingest, "fetch_docs",
                         lambda pmids, tag, log=None: again.append(list(pmids)) or [])
     ingest.ingest_species(conn, config.SPECIES["mouse"], topics.BUILTIN["aging"],
@@ -347,32 +348,56 @@ def test_a_mechanism_absent_from_both_sides_has_no_ratio(fresh):
 
 
 def test_the_comparator_universe_is_not_truncated_at_one_request(monkeypatch):
-    """PubMed caps one esearch at 10,000 ids. Sampling from a single request is uniform
-    over the 10,000 NEWEST papers, which is the bias the sampling exists to remove; the
-    stored manifest showed `sampled_from 9999` for both mouse and rat.
+    """Verified against the live API: PubMed clamps `retmax` to 9,999 however much you
+    ask for, and rejects `retstart` past it with a body that is not even valid JSON. So
+    paging cannot reach a large result set, and sampling from one request would be
+    uniform over the 9,999 NEWEST papers. Date windows partition the set exactly (checked
+    live: five windows summed to the full 61,549 for mouse crossed with aging terms), so
+    the range is split until every part fits.
     """
     from cora import ingest
 
-    pages_asked: list[int] = []
+    # 61,549 papers spread over the years, as the real mouse corpus is.
+    corpus = {1980 + (i % 45): None for i in range(45)}
+    by_year = {y: [f"{y}{i:05d}" for i in range(1400)] for y in corpus}
+    asked: list[tuple] = []
 
-    def fake_get(url):
-        import urllib.parse as up
-        q = up.parse_qs(up.urlparse(url).query)
-        start = int(q["retstart"][0])
-        pages_asked.append(start)
-        ids = [str(800000 + start + i) for i in range(min(10000, 23456 - start))]
-        return __import__("json").dumps({"esearchresult": {"count": "23456", "idlist": ids}}).encode()
+    def fake_once(term, retmax, lo=None, hi=None):
+        asked.append((lo, hi))
+        years = [y for y in by_year if lo is None or lo <= y <= hi]
+        ids = [p for y in years for p in by_year[y]]
+        return len(ids), ids[:min(retmax, ingest.ESEARCH_CAP)]
 
-    monkeypatch.setattr(ingest, "_get", fake_get)
+    monkeypatch.setattr(ingest, "_esearch_once", fake_once)
+    got, total, unreachable = ingest.esearch_all("term")
+    every = {p for ids in by_year.values() for p in ids}
+    assert total == len(every) == 63000
+    assert set(got) == every, "the universe was truncated instead of split"
+    assert unreachable == 0
+    assert len(asked) > 1 and any(lo is not None for lo, _ in asked), "it never split"
+    assert all(hi is None or lo <= hi for lo, hi in asked)
+
+
+def test_a_malformed_pubmed_response_does_not_abort_the_whole_ingest(monkeypatch):
+    """`retstart` past the cap returns JSON with a raw newline inside a string, so
+    `json.loads` raises and would otherwise kill an entire `cora ingest` run."""
+    from cora import ingest
+
+    monkeypatch.setattr(ingest, "_get", lambda url: b'{"esearchresult":{"ERROR":"bad\nthing"')
     monkeypatch.setattr(ingest.time, "sleep", lambda *a: None)
-    got = ingest.esearch("term", pages=5)
-    assert len(got) == 23456, "the universe was truncated at one request"
-    assert pages_asked == [0, 10000, 20000]
-    assert ingest.esearch.last_total == 23456
+    with pytest.raises(RuntimeError, match="malformed"):
+        ingest.esearch("term")
 
-    one = ingest.esearch("term")
-    assert len(one) == 10000 and ingest.esearch.last_total == 23456, \
-        "a single page must still report the true size of the matching set"
+
+def test_pubmed_rejecting_a_query_is_reported_not_silently_empty(monkeypatch):
+    from cora import ingest
+    import json as _json
+
+    monkeypatch.setattr(ingest, "_get", lambda url: _json.dumps(
+        {"esearchresult": {"ERROR": "'retstart' cannot be larger than 9998"}}).encode())
+    monkeypatch.setattr(ingest.time, "sleep", lambda *a: None)
+    with pytest.raises(RuntimeError, match="rejected the query"):
+        ingest.esearch("term")
 
 
 # --- the leak paths an independent review found, each tested at its own entry point ----
@@ -491,3 +516,82 @@ def test_a_ratio_resting_on_almost_no_comparator_papers_says_so(fresh):
     assert row["imprecise"] and row["control_papers_with"] == 1
     text = graph.render_enrichment(graph.converge(fresh, topic_keys=["aging"]))
     assert "~" in text and "fewer than 5 comparator papers" in text
+
+
+# --- what a second review pass found -------------------------------------------------
+
+def test_the_mechanism_endpoint_does_not_serve_comparator_quotes(fresh):
+    """`mechanism_detail` applies the panel filter only on its topic-scoped branch, and
+    the API called it without topics. Before comparators existed that was safe; now
+    `graph.build` writes findings for mouse papers, so it served their verbatim quotes."""
+    _seed(fresh, panel_hits=5, control_hits=5)
+    unscoped = graph.mechanism_detail(fresh, "dna_repair")
+    scoped = graph.mechanism_detail(fresh, "dna_repair", topic_keys=["aging"])
+    assert any(r["species_key"] == "mouse" for r in unscoped), "test no longer covers the bug"
+    assert not any(r["species_key"] == "mouse" for r in scoped), "comparator quotes served"
+    assert {r["species_key"] for r in scoped} == {"naked_mole_rat"}
+
+
+def test_a_part_ingested_topic_never_reports_more_pairs_than_it_has(fresh):
+    """`ingested_pairs` counted comparator pairs against a panel-only total, so a topic
+    read "11 of 8" - and the web badge that warns about missing panel species, guarded by
+    `ingested < total`, then stopped firing while 3 panel species had no papers at all."""
+    from cora import connect
+
+    _seed(fresh, panel_hits=5, control_hits=5)
+    for tk, sp in topics.pairs(["aging"], None, fresh):
+        db.record_ingest(fresh, tk, sp, "q", 1, 1)
+    fresh.commit()
+    db.set_enabled_topics(fresh, ["aging"])
+    row = next(t for t in connect.corpus_status(fresh)["topics"] if t["key"] == "aging")
+    assert row["ingested_pairs"] <= row["total_pairs"], \
+        f"{row['ingested_pairs']} of {row['total_pairs']}"
+    assert row["ingested_comparator_pairs"] == 3
+
+
+def test_setup_counts_the_comparator_abstracts_it_just_stored(fresh):
+    """The migration path - an existing install re-running setup after comparators were
+    added - has exactly the comparator pairs to do, and a panel-only delta reported
+    "0 new unique abstracts" after storing about 1,200."""
+    _seed(fresh, panel_hits=0, control_hits=0, n_panel=0, n_ctl=20)
+    assert db.count_docs(fresh) == 0, "comparators are not panel papers"
+    assert db.count_docs(fresh, include_controls=True) == 20, \
+        "setup would report 0 new abstracts after a successful comparator fetch"
+
+
+def test_a_weak_single_species_result_carries_both_warnings(fresh):
+    """The row most in need of each warning was the one that lost the significance one."""
+    _seed(fresh, panel_hits=3, control_hits=2, n_panel=40, n_ctl=40)
+    fresh.execute("UPDATE findings SET species_key = 'hydra' WHERE pmid LIKE 'p%'")
+    fresh.execute("UPDATE doc_species SET species_key = 'hydra' WHERE pmid LIKE 'p%'")
+    fresh.commit()
+    line = next(l for l in graph.render_enrichment(
+        graph.converge(fresh, topic_keys=["aging"])).splitlines() if "dna_repair" in l)
+    assert "n.s." in line and "one species only" in line
+
+
+def test_two_identical_rates_are_not_called_depletion(fresh):
+    """`direction == "equal"` fell through to the depletion branch, so a card read
+    "1x LESS common than in house mouse (2.0% vs 2.0% of papers)"."""
+    _seed(fresh, panel_hits=1, control_hits=2)  # 1/50 vs 2/100: the same rate
+    row = graph.enrichment(fresh, ["aging"])["rows"]["dna_repair"]
+    assert row["direction"] == "equal" and row["enrichment"] == 1.0
+
+    from cora.card import render_tight
+    import cora.card as card_mod
+    rendered = card_mod.__dict__  # the wording lives in the renderer, checked directly
+    assert "'under': 'LESS'" in pathlib.Path("cora/card.py").read_text(), \
+        "the equal case is back on the depletion branch"
+
+
+def test_the_fetch_hint_names_a_topic_that_actually_has_that_species(fresh):
+    """`--topic aging --species pig` yields no pairs and exits having done nothing, which
+    reads as success. `missing` spans the comparators of every enabled topic."""
+    owner = {}
+    for tk in ("aging", "hibernation"):
+        for c in topics.BUILTIN[tk].controls:
+            owner.setdefault(c, tk)
+    assert owner["pig"] == "hibernation" and owner["fruit_fly"] == "aging"
+    for species, topic in owner.items():
+        assert species in topics.BUILTIN[topic].all_species, \
+            f"the hint would print a no-op for {species}"

@@ -793,7 +793,9 @@ def render_enrichment(rows: list[dict], width: int = 96) -> str:
         # A mechanism found in ONE species is not convergence however enriched it is: the
         # naked mole-rat's hyaluronan is a famous single-species result, and printing 20x
         # beside it without this would read as a cross-species pattern.
-        flag = "  one species only" if n_sp == 1 else ("" if e["q"] < 0.05 else "  n.s.")
+        # Both, not either: a single-species mechanism that also failed the correction is
+        # the row most in need of each warning, and picking one dropped the other.
+        flag = ("" if e["q"] < 0.05 else "  n.s.") + ("  one species only" if n_sp == 1 else "")
         shown = f"{e['enrichment']:.2f}x" if e["bound"] != "at least" else f">={e['enrichment']:.1f}x"
         if e.get("imprecise"):
             shown = "~" + shown

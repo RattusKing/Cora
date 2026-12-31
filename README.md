@@ -362,37 +362,61 @@ never calls a model, and does four things:
 
 ## What the comparison found
 
-On the aging corpus — 669 panel papers against 1,172 comparator papers (mouse, rat, fruit
-fly), each mechanism counted once per paper, q Benjamini-Hochberg adjusted across all 18:
+On the aging corpus — 669 panel papers against 1,144 comparator papers (mouse, rat, fruit
+fly), each mechanism counted once per paper, q Benjamini-Hochberg adjusted across all 18.
+The comparator corpus is a seeded random sample drawn from the **whole** matching
+literature (61,549 mouse papers, 40,486 rat, 7,399 fly), not from the most recent slice —
+see the warning below about what happens otherwise.
 
 | Mechanism | Panel | Comparators | Enrichment | q |
 |---|---|---|---|---|
-| hyaluronan | 3.3% | 0.1% | **38.5×** | 0.0000 |
-| cancer resistance | 13.6% | 0.5% | **26.6×** | 0.0000 |
-| metabolic rate | 2.5% | 0.3% | 9.9× | 0.0000 |
-| cold adaptation | 0.7% | 0.1% | 8.8× | 0.0364 |
-| diapause | 2.5% | 0.4% | 6.0× | 0.0002 |
-| low-oxygen tolerance | 7.3% | 1.4% | 5.4× | 0.0000 |
-| telomere | 4.8% | 1.5% | 3.2× | 0.0001 |
-| DNA repair | 9.3% | 3.2% | 2.9× | 0.0000 |
-| *senescence* | 3.4% | 9.3% | *0.37×* | 0.0000 |
-| *inflammation* | 10.2% | 23.7% | *0.43×* | 0.0000 |
-| *apoptosis* | 3.4% | 7.9% | *0.43×* | 0.0002 |
-| *nutrient sensing* | 7.2% | 13.5% | *0.53×* | 0.0001 |
+| diapause | 2.5% | 0.0% | ≥58× *(one species)* | 0.000 |
+| cancer resistance | 13.6% | 0.6% | **22.2×** | 0.000 |
+| hyaluronan | 3.3% | 0.3% | 12.5× *(one species)* | 0.000 |
+| telomere | 4.8% | 0.9% | 5.5× | 0.000 |
+| metabolic rate | 2.5% | 0.5% | 4.9× | 0.001 |
+| DNA repair | 9.3% | 1.9% | 4.8× | 0.000 |
+| low-oxygen tolerance | 7.3% | 1.7% | 4.4× | 0.000 |
+| epigenetics | 5.4% | 2.6% | 2.1× | 0.008 |
+| stem cells | 10.2% | 5.2% | 2.0× | 0.000 |
 
-Oxidative stress, mitochondria, proteostasis, epigenetics and stem cells show **no
-difference** after correction.
+Nine of eighteen mechanisms show no difference after correction, **including the four
+most-cited hallmarks of aging**: oxidative stress (1.05×), mitochondria (1.10×),
+proteostasis (1.24×) and inflammation (0.78×) appear at essentially the same rate in
+long-lived animals as in mice, rats and flies. **No mechanism is significantly depleted.**
 
-Two things are worth noticing. The mechanisms the old breadth ranking put at the top —
-DNA repair, mitochondria, oxidative stress, inflammation — are mostly the generic ones;
-inflammation and senescence are *significantly less* common in long-lived animals than in
-mice. And hyaluronan and diapause, though strongly enriched, come from **one species
-each** (naked mole-rat, killifish), so the report flags them: enrichment is not
+Cancer resistance is the one strong, broad result: 22× more common, across four species
+in three lineages. Diapause and hyaluronan are more enriched still but come from **one
+species each** (killifish, naked mole-rat), so the report flags them — enrichment is not
 convergence, and the two are shown side by side.
 
-What this cannot settle: the comparator corpus is a seeded random sample, mouse and rat
-aging literature is dominated by inflammation and senescence research, and the killifish
-in the panel is itself short-lived. Each topic states its own caveat in the report.
+### A worked example of why the comparator sample matters
+
+An earlier version of this table reported five mechanisms as *significantly depleted* in
+long-lived animals — senescence at 0.38×, inflammation 0.43×, apoptosis 0.45×, nutrient
+sensing 0.54×, extracellular matrix 0.56×, every one at q < 0.001. **All five were
+artifacts, and none survives.** The cause: PubMed caps one query at 9,999 ids and refuses
+to page past it, so the comparator sample had been drawn from the 9,999 *newest* mouse and
+rat papers rather than from all 61,549. Senescence and inflammation are exactly the topics
+whose study has grown fastest, so the recent slice overrepresented them — and
+overrepresenting a mechanism among the comparators manufactures an apparent depletion in
+the panel. Sampling from the full date-partitioned universe erases all five:
+
+| Mechanism | Recent-slice comparators | Full-universe comparators |
+|---|---|---|
+| senescence | 0.38×, q 0.000 | 0.91×, q 0.796 |
+| inflammation | 0.43×, q 0.000 | 0.78×, q 0.130 |
+| apoptosis | 0.45×, q 0.000 | 0.72×, q 0.260 |
+| nutrient sensing | 0.54×, q 0.000 | 0.80×, q 0.260 |
+| extracellular matrix | 0.56×, q 0.000 | 0.92×, q 0.796 |
+
+The enrichments held, though their sizes moved (cancer resistance 26.6× → 22.2×,
+hyaluronan 38.5× → 12.5×, DNA repair 2.9× → 4.8×).
+
+What this still cannot settle: the comparator corpus is a sample of 400 per species, so a
+rate near 0.5% rests on a handful of papers and the report marks those ratios as coarse;
+the lexicon counts mentions, not measured effects; and the killifish in the panel is
+itself short-lived. Each topic states its own caveat in the report.
 
 ## Graph-lite convergence
 
