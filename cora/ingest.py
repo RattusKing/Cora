@@ -236,6 +236,9 @@ def fetch_docs(pmids: list[str], tag: str, keep_empty: bool = False, log=print) 
         xml_text = efetch_xml(chunk)
         snap = config.SNAPSHOT_DIR / f"{tag}_{stamp}_{i // BATCH:03d}.xml"
         snap.write_text(xml_text, encoding="utf-8")
+        got = xml_text.count("<PubmedArticle>") + xml_text.count("<PubmedBookArticle>")
+        if got < len(chunk) // 2:
+            raise RuntimeError(f"PubMed returned {got} of {len(chunk)} papers asked for; try again")
         docs = parse_pubmed_xml(xml_text, keep_empty=keep_empty)
         for d in docs:
             d["retrieved_at"] = db.now_iso()
@@ -351,7 +354,8 @@ def ingest_species(
         # in four topics and rat in all five, each with a different query and therefore a
         # disjoint sample, so a species-wide delete wiped the previous topic's sample while
         # `record_ingest` still marked that pair done, leaving it silently empty.
-        keep = {d["pmid"] for d in docs}
+        # What the SEARCH returned, not what was parsed: a paper missing from a fetch still matches.
+        keep = set(pmids)
         gone = [r["pmid"] for r in conn.execute(
             "SELECT pmid FROM doc_pair WHERE topic_key = ? AND species_key = ?",
             (topic.key, species.key)).fetchall() if r["pmid"] not in keep]
@@ -372,6 +376,15 @@ def ingest_species(
 
 class IngestIncomplete(RuntimeError):
     """Some pairs could not be fetched. Every other pair was, and is saved."""
+
+
+def changed_terms(conn, pairs: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """Pairs last fetched with search terms that are no longer the topic's."""
+    registry = topics.all_topics(conn)
+    recorded = {(r["topic_key"], r["species_key"]): r["query"]
+                for r in conn.execute("SELECT topic_key, species_key, query FROM ingest_state")}
+    return [p for p in pairs if p in recorded and not recorded[p].startswith("(migrated")
+            and recorded[p] != build_query(config.SPECIES[p[1]], registry[p[0]])]
 
 
 def ingest_all(
@@ -495,6 +508,7 @@ def update_species(
     return {
         "topic": topic.key, "species": species.key, "query": term, "pmids": current, "new": new,
         "gone": gone, "stored": len(docs), "docs": docs, "date": db.today(),
+        "stale_terms": stale_terms,
     }
 
 

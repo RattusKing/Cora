@@ -75,7 +75,10 @@ def run(
         res.add("ingest", "skipped", "--skip ingest")
     else:
         have = db.ingested_pairs(conn)
-        todo = list(pairs) if refresh else [p for p in pairs if p not in have]
+        # A pair fetched with search terms that have since changed is not done either: leaving
+        # it would compare a panel and its comparators collected by different searches.
+        changed = set(ingest.changed_terms(conn, pairs))
+        todo = list(pairs) if refresh else [p for p in pairs if p not in have or p in changed]
         if not todo:
             res.add("ingest", "skipped", f"all {len(pairs)} topic/species pairs already ingested (use --refresh to re-fetch; new papers arrive via `cora recheck`)")
         else:

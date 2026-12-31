@@ -205,10 +205,12 @@ def _enrichment_phrase(e: dict) -> str:
     else:
         size = f"{e['enrichment']:g}x"
     tail = "" if e["q"] < 0.05 else " · not significant"
-    coarse = " · rests on under 5 comparator papers" if e.get("imprecise") else ""
+    coarse = " · rests on under 5 papers on one side" if e.get("imprecise") else ""
     # The comparison's own species count, not the card's: across topics or extractors the
     # card can list several species while this rate rests on one.
-    only = " · ONE species, so not convergence" if e.get("n_species") == 1 else ""
+    only = f" · {e['support_note']}, so not convergence" if e.get("support_note") else ""
+    if e.get("missing_controls"):
+        only += f" · incomplete: no papers yet from {', '.join(e['missing_controls'])}"
     return (f"{size} as common as in {names} ({e['panel_rate']}% vs {e['control_rate']}% of "
             f"papers, q={e['q']:.3f}){tail}{coarse}{only}")
 

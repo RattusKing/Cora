@@ -525,7 +525,7 @@ def test_a_ratio_resting_on_almost_no_comparator_papers_says_so(fresh):
     row = graph.enrichment(fresh, ["aging"])["rows"]["dna_repair"]
     assert row["imprecise"] and row["control_papers_with"] == 1
     text = graph.render_enrichment(graph.converge(fresh, topic_keys=["aging"]))
-    assert "~" in text and "fewer than 5 comparator papers" in text
+    assert "~" in text and "fewer than 5 papers on one side" in text
 
 
 # --- what a second review pass found -------------------------------------------------
@@ -940,7 +940,7 @@ def test_the_imprecise_legend_only_appears_with_an_imprecise_row(fresh):
     text = graph.render_enrichment(graph.converge(fresh, topic_keys=["aging"]))
     assert ">=" in text
     if "~" not in text.replace("fewer than 5", ""):
-        assert "fewer than 5 comparator papers" not in text
+        assert "fewer than 5 papers on one side" not in text
 
 
 def test_asking_retrieval_for_a_comparator_explains_itself(fresh):
@@ -960,12 +960,12 @@ def test_asking_retrieval_for_a_comparator_explains_itself(fresh):
 
 def test_a_mechanism_absent_from_both_sides_reaches_the_report(fresh):
     """The synthetic-row filter required a comparator finding, so a mechanism mentioned
-    nowhere vanished and `render_enrichment`'s "not mentioned on either side" branch was
+    nowhere vanished and `render_enrichment`'s "no positive mention on either side" branch was
     unreachable - contradicting `enrichment`'s documented contract."""
     _seed(fresh, panel_hits=10, control_hits=5)
     rows = graph.converge(fresh, topic_keys=["aging"])
     text = graph.render_enrichment(rows)
-    assert "not mentioned on either side" in text
+    assert "no positive mention on either side" in text
     assert "telomere" in text
 
 
@@ -995,7 +995,7 @@ def test_the_card_keeps_the_imprecise_marker(fresh):
     e = graph.enrichment(fresh, ["aging"])["rows"]["dna_repair"]
     assert e["imprecise"]
     phrase = _enrichment_phrase(e)
-    assert phrase.startswith("about ") and "under 5 comparator papers" in phrase
+    assert phrase.startswith("about ") and "under 5 papers on one side" in phrase
 
 
 def test_q_is_not_rounded_before_it_is_compared(fresh):
@@ -1269,7 +1269,7 @@ def test_the_species_count_comes_from_the_same_reading_as_the_rate(fresh):
     assert "1/8" in line and "one species only" in line
 
     from cora.card import _enrichment_phrase
-    assert "ONE species" in _enrichment_phrase(graph.enrichment(fresh, ["aging"])["rows"]["dna_repair"])
+    assert "one species only, so not convergence" in _enrichment_phrase(graph.enrichment(fresh, ["aging"])["rows"]["dna_repair"])
 
 
 def test_a_model_build_replaces_its_own_comparator_rows(fresh):
@@ -1566,3 +1566,87 @@ def test_the_ratio_is_worded_as_a_ratio(fresh):
     _seed(fresh, panel_hits=0, control_hits=40)
     text = _enrichment_phrase(graph.enrichment(fresh, ["aging"])["rows"]["dna_repair"])
     assert text.startswith("at most 0.0") and "as common as in" in text and "LESS" not in text
+
+
+def test_a_species_with_a_narrower_search_supplies_evidence_but_no_rate(fresh):
+    """Zebrafish regeneration papers must have the word in the title; mouse papers need not."""
+    cut = "The amputated fin regenerated and stem cells contributed to regeneration. " * 3
+    for i in range(20):
+        _paper(fresh, f"z{i}", "zebrafish", "regeneration", cut)
+        _paper(fresh, f"a{i}", "axolotl", "regeneration")
+        _paper(fresh, f"c{i}", "mouse", "regeneration")
+    _paper(fresh, "zc", "zebrafish", "regeneration", cut); _paper(fresh, "zc", "mouse", "regeneration", cut)
+    fresh.commit(); _build(fresh, "regeneration")
+    e = graph.enrichment(fresh, ["regeneration"])
+    assert (e["panel_papers"], e["control_papers"]) == (20, 20)
+    assert e["rows"]["stem_cells"]["panel_papers_with"] == 0
+    assert "left out of the rates: zebrafish" in graph.render_enrichment_by_topic(fresh, ["regeneration"])
+    assert "zebrafish" in next(r for r in graph.converge(fresh, topic_keys=["regeneration"])
+                               if r["mechanism"] == "stem_cells")["supporting_species"]
+
+
+def test_null_results_are_reported_beside_the_rates(fresh):
+    for i in range(10):
+        _paper(fresh, f"p{i}", "naked_mole_rat", text="DNA repair capacity did not differ between the groups. " * 3)
+        _paper(fresh, f"c{i}", "mouse", text=REPAIR)
+    fresh.commit(); _build(fresh)
+    row = graph.enrichment(fresh, ["aging"])["rows"]["dna_repair"]
+    assert row["panel_papers_with"] == 0 and row["null_results"] == {"panel": 10, "control": 0}
+    assert "dna_repair 10/0" in graph.render_enrichment_by_topic(fresh, ["aging"])
+
+
+def test_a_ratio_resting_on_few_panel_papers_is_coarse_too(fresh):
+    _seed(fresh, panel_hits=1, control_hits=60, n_panel=50, n_ctl=100)
+    assert graph.enrichment(fresh, ["aging"])["rows"]["dna_repair"]["imprecise"]
+
+
+def test_support_from_reviews_alone_is_flagged(fresh):
+    from cora.card import _enrichment_phrase
+
+    _seed(fresh, panel_hits=20, control_hits=5)
+    fresh.execute("UPDATE findings SET evidence_type = 'review' WHERE pmid LIKE 'p%'"); fresh.commit()
+    assert "reviews only" in graph.render_enrichment_by_topic(fresh, ["aging"])
+    assert "reviews only" in _enrichment_phrase(graph.enrichment(fresh, ["aging"])["rows"]["dna_repair"])
+
+
+def test_a_comparison_missing_some_comparators_says_so(fresh):
+    _seed(fresh, panel_hits=20, control_hits=5)  # mouse only: no rat, no fruit fly
+    text = graph.render_enrichment_by_topic(fresh, ["aging"])
+    assert "INCOMPLETE: no papers from fruit_fly, rat" in text and "--species fruit_fly rat" in text
+    _paper(fresh, "r1", "rat"); _paper(fresh, "f1", "fruit_fly"); fresh.commit(); _mark_read(fresh)
+    assert "INCOMPLETE" not in graph.render_enrichment_by_topic(fresh, ["aging"])
+
+
+def test_a_paper_missing_from_a_fetch_is_not_released(fresh):
+    """The search still returned it, so it still matches."""
+    from cora import ingest
+
+    sp, t = config.SPECIES["mouse"], topics.BUILTIN["aging"]
+    ids = [f"m{i}" for i in range(6)]
+    for fetch in (_fetch, lambda pmids, tag, log=None: _fetch(pmids[:2], tag)):
+        ingest.ingest_species(fresh, sp, t, search_fn=lambda q: ids, fetch_fn=fetch, sample=20, log=lambda *a: None)
+    assert _held(fresh, "mouse") == ids
+
+
+def test_a_fetch_that_comes_back_mostly_empty_is_an_error(monkeypatch, tmp_path):
+    from cora import ingest
+
+    monkeypatch.setattr(config, "SNAPSHOT_DIR", tmp_path)
+    monkeypatch.setattr(ingest, "efetch_xml", lambda pmids: "<PubmedArticleSet></PubmedArticleSet>")
+    with pytest.raises(RuntimeError, match="0 of 40 papers"):
+        ingest.fetch_docs([str(i) for i in range(40)], "t", log=lambda *a: None)
+
+
+def test_changed_terms_are_refetched_by_setup_and_named_by_the_recheck(monkeypatch, tmp_path, fresh):
+    from cora import ingest, recheck
+
+    monkeypatch.setattr(config, "MANIFEST_PATH", tmp_path / "manifest.json")
+    pairs = [("aging", "naked_mole_rat"), ("aging", "hydra")]
+    ingest.ingest_all(fresh, search_fn=lambda q: ["a"], fetch_fn=_fetch, log=lambda *a: None, pairs=pairs)
+    assert ingest.changed_terms(fresh, pairs) == []
+    fresh.execute("UPDATE ingest_state SET query = 'old terms' WHERE species_key = 'hydra'"); fresh.commit()
+    assert ingest.changed_terms(fresh, pairs) == [("aging", "hydra")]
+    report = recheck.run(fresh, species_keys=["naked_mole_rat", "hydra"], topic_keys=["aging"],
+                         search_fn=lambda q: ["a"], fetch_fn=lambda *a, **k: [], log=lambda *a: None)
+    text = recheck.render_report(report, {})
+    assert "! aging/hydra: its search terms changed" in text and "aging/naked_mole_rat: its search" not in text

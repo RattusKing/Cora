@@ -27,6 +27,7 @@ from __future__ import annotations
 import json
 import random
 import re
+import textwrap
 from collections import Counter, defaultdict
 from typing import Literal, Protocol
 
@@ -527,6 +528,16 @@ def enrichment(
         elif r["species_key"] in ctl:
             sides["control"].add(r["pmid"])
     sides["control"] -= sides["panel"]
+    # A species with a narrower search of its own (zebrafish regeneration must have the word
+    # in the title) is not being asked the question its comparators were, and its rates would
+    # measure the filter. It still supplies evidence and breadth, just not a rate.
+    registry = topics_mod.all_topics(conn)
+    narrowed = sorted({sp for k in tks for sp, _ in registry[k].narrow} & panel)
+    if narrowed:
+        panel -= set(narrowed)
+        marks_p = ",".join("?" * len(panel))
+        sides["panel"] &= {r["pmid"] for r in conn.execute(
+            f"SELECT pmid FROM doc_species WHERE species_key IN ({marks_p})", sorted(panel))}
     if not sides["panel"]:
         return _not_compared("no panel papers are stored for this topic yet")
     if not sides["control"]:
@@ -553,6 +564,9 @@ def enrichment(
     min_rank = TIER_RANK[min_tier]
     hits: dict[str, dict[str, set[str]]] = {m: {"panel": set(), "control": set()} for m in vocab}
     ctl_species: dict[str, set[str]] = defaultdict(set)
+    # "DNA repair did not differ" is not a mention in support, so it stays out of the rate,
+    # but reporting that mechanism as simply absent would hide that somebody looked.
+    nulls: dict[str, dict[str, set[str]]] = {m: {"panel": set(), "control": set()} for m in vocab}
     # Species with primary evidence, from the same reading as the rates. Taking this from
     # `converge` let a model extractor's species count sit beside the lexicon's rate, which
     # hid the "one species only" warning on a rate that rested on one species.
@@ -560,7 +574,12 @@ def enrichment(
     rank = topics_mod.lineage_rank_for(tks, conn)
     for f in _load_findings(conn, extractor, tks):
         m = f["mechanism"]
-        if m not in hits or f["tier"] == "tested_negative":
+        if m not in hits:
+            continue
+        if f["tier"] == "tested_negative":
+            for side, keys in (("panel", panel), ("control", ctl)):
+                if f["pmid"] in sides[side] and f["species_key"] in keys:
+                    nulls[m][side].add(f["pmid"])
             continue
         if TIER_RANK.get(f["tier"], 0) < min_rank:
             continue
@@ -622,7 +641,7 @@ def enrichment(
             "bound": bound,
             # A 38x that rests on one comparator paper is a real difference measured
             # coarsely: at this sample size one paper either way moves it by a third.
-            "imprecise": ratio is not None and b_ < 5,
+            "imprecise": ratio is not None and min(a_, b_) < 5,
             # The comparators that actually contributed papers, not the topic's declared
             # list: naming a species whose pair was never ingested tells the reader the
             # comparison rests on an animal that is not in it.
@@ -644,6 +663,12 @@ def enrichment(
             "n_lineages": len({_lineage(sp, rank) for sp in panel_support[m]}),
             "panel_species": len(panel),
             "unread": unread,
+            "null_results": {side: len(p) for side, p in nulls[m].items()},
+            "support_note": ("one species only" if len(panel_support[m]) == 1 else
+                             "reviews only, no primary study" if a_ and not panel_support[m] else ""),
+            "missing_controls": sorted(ctl - contributing),
+            "narrowed_out": narrowed,
+            "topic": tks[0],
         }
     q = stats.benjamini_hochberg(raw)
     notes = [t.control_note for t in
@@ -940,7 +965,7 @@ def _enrichment_table(es: list[dict], width: int = 96) -> str:
     def line(e: dict) -> str:
         # Both flags, not either: one species is not convergence however enriched it is, and
         # a row that also failed the correction needs each warning.
-        flag = ("" if e["q"] < 0.05 else "  n.s.") + ("  one species only" if e["n_species"] == 1 else "")
+        flag = ("" if e["q"] < 0.05 else "  n.s.") + (f"  {e['support_note']}" if e["support_note"] else "")
         # One marker, not two stacked: a bound is already the coarser statement.
         if e["bound"] == "at least":
             shown = f">={e['enrichment']:.1f}x"
@@ -959,20 +984,30 @@ def _enrichment_table(es: list[dict], width: int = 96) -> str:
     if under:
         out += ["--- under-represented: MORE common in ordinary animals than in the panel ---"] + under
     if absent:
-        out.append(f"not mentioned on either side (no rate to compare): {', '.join(absent)}")
+        out.append(f"no positive mention on either side (no rate to compare): {', '.join(absent)}")
     if too_few:
         out.append(f"mentioned on one side only, in too few papers for a ratio: {', '.join(too_few)}")
     if any(e["imprecise"] and not e["bound"] for e in ranked):
-        out.append("~ = rests on fewer than 5 comparator papers, so the ratio is coarse "
+        out.append("~ = rests on fewer than 5 papers on one side, so the ratio is coarse "
                    "(the q-value still holds)")
     out.append("q = Benjamini-Hochberg adjusted across this topic's mechanisms; a mechanism is "
                "counted once per paper")
+    tested = [f"{e['mechanism']} {e['null_results']['panel']}/{e['null_results']['control']}"
+              for e in es if any(e["null_results"].values())]
+    if tested:
+        out += textwrap.wrap("papers reporting no effect, not counted in the rates "
+                             "(panel/comparators): " + ", ".join(tested), width, subsequent_indent="  ")
+    # A partial comparison must not pass for the full one
+    if es[0]["missing_controls"]:
+        out.append(f"INCOMPLETE: no papers from {', '.join(es[0]['missing_controls'])}. Run `cora ingest "
+                   f"--topic {es[0]['topic']} --species {' '.join(es[0]['missing_controls'])}`, then `cora graph build`")
+    if es[0]["narrowed_out"]:
+        out.append(f"left out of the rates: {', '.join(es[0]['narrowed_out'])}, whose search is narrower "
+                   "than the comparators'")
     waiting = es[0]["unread"]
     if waiting["panel"] or waiting["control"]:
         out.append(f"left out: {waiting['panel']} panel and {waiting['control']} comparator papers "
                    "stored but not read yet - run `cora graph build`")
-    import textwrap
-
     for note in es[0].get("control_notes", []):
         body = textwrap.wrap(re.sub(r"\s+", " ", note), max(40, width - 9)) or [""]
         out.append("caveat:  " + "\n         ".join(body))

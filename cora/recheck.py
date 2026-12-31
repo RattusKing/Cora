@@ -135,6 +135,7 @@ def run(
         per_pair[pid] = {
             "topic": tk, "species": sk, "n_pmids": len(r["pmids"]),
             "new": len(r["new"]), "gone": len(r["gone"]), "stored": r["stored"],
+            "stale_terms": r["stale_terms"],
         }
         new_docs.extend(r["docs"])
         prev = manifest["pairs"].get(pid) or manifest.get("species", {}).get(sk, {})
@@ -194,6 +195,10 @@ def render_report(report: Report, cards_by_id: dict[str, Card]) -> str:
         f"recheck {report.date} · {topic_bit}{len(report.species)} topic/species pair{'s' if len(report.species) != 1 else ''}"
         f" · {report.n_new} new abstract{'s' if report.n_new != 1 else ''} ({per}) · {report.n_gone} no longer returned"
     )
+    for v in report.species.values():
+        if v.get("stale_terms"):
+            head += (f"\n! {v['topic']}/{v['species']}: its search terms changed since it was last fetched in "
+                     f"full - run `cora ingest --topic {v['topic']} --species {v['species']}`")
     if not report.touches and not report.flags:
         return head + f"\nnothing changed for the {report.n_cards_live} live cards"
     lines = [head]
