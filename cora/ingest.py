@@ -56,13 +56,37 @@ def build_query(species: config.Species, topic: topics.Topic | None = None) -> s
     return topic.query(species.query, species.key)
 
 
-def esearch(term: str, retmax: int = 10000) -> list[str]:
-    url = f"{config.EUTILS_BASE}/esearch.fcgi?" + _params(
-        {"term": term, "retmax": str(retmax), "retmode": "json", "datetype": "edat"}
-    )
-    data = json.loads(_get(url))
-    time.sleep(config.EUTILS_SLEEP)
-    return list(data.get("esearchresult", {}).get("idlist", []))
+def esearch(term: str, retmax: int = 10000, pages: int = 1) -> list[str]:
+    """PMIDs for a query, newest first.
+
+    `pages` > 1 walks `retstart` to collect more than one request's worth. A comparator
+    sample needs it: PubMed caps one esearch at 10,000 ids, so sampling from a single
+    request is uniform over the 10,000 NEWEST papers rather than over the literature -
+    and recency is precisely the confound the random sampling exists to remove.
+
+    Also records the true size of the matching set on `esearch.last_total`, so a caller
+    can report the universe honestly even when it did not collect all of it.
+    """
+    out: list[str] = []
+    total = 0
+    for page in range(max(1, pages)):
+        url = f"{config.EUTILS_BASE}/esearch.fcgi?" + _params(
+            {"term": term, "retmax": str(retmax), "retstart": str(page * retmax),
+             "retmode": "json", "datetype": "edat"}
+        )
+        data = json.loads(_get(url))
+        time.sleep(config.EUTILS_SLEEP)
+        res = data.get("esearchresult", {})
+        try:
+            total = int(res.get("count") or 0)
+        except (TypeError, ValueError):
+            total = 0
+        ids = list(res.get("idlist", []))
+        out.extend(ids)
+        if len(ids) < retmax or len(out) >= total:
+            break
+    esearch.last_total = max(total, len(out))  # type: ignore[attr-defined]
+    return out
 
 
 def efetch_xml(pmids: list[str]) -> str:
@@ -213,13 +237,20 @@ def ingest_species(
     """
     term = build_query(species, topic)
     tag = _snapshot_tag(topic.key, species.key)
-    pmids = search_fn(term) if search_fn else esearch(term, retmax=retmax)
-    total = len(pmids)
+    # A sampled corpus needs its whole universe, not one request's worth: five pages
+    # covers 50,000 papers, and `sampled_from` reports the true total either way.
+    pmids = (search_fn(term) if search_fn
+             else esearch(term, retmax=retmax, pages=5 if sample is not None else 1))
+    total = max(len(pmids), getattr(esearch, "last_total", 0) if not search_fn else 0)
     sampled_from = 0
-    if sample is not None and total > sample:
+    if sample is not None and len(pmids) > sample:
         sampled_from = total
+        collected = len(pmids)
         pmids = sorted(random.Random(f"{seed}:{topic.key}:{species.key}").sample(pmids, sample))
-        log(f"[{tag}] {total} PMIDs, sampling {sample} at random (seed {seed})")
+        # Says plainly when the universe was larger than what could be collected, so the
+        # sample is never reported as drawn from more than it really was.
+        scope = f"{collected} collected of {total}" if total > collected else f"{total}"
+        log(f"[{tag}] {scope} PMIDs, sampling {sample} at random (seed {seed})")
     log(f"[{tag}] {len(pmids)} PMIDs for: {term}")
     docs = (fetch_fn or fetch_docs)(pmids, tag, log=log) if pmids else []
     for d in docs:

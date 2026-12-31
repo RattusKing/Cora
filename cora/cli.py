@@ -122,9 +122,12 @@ def cmd_fulltext(args):
         _print_fulltext_status(conn, tks)
         conn.close()
         return
+    # Comparator papers are counted, never quoted, so there is nothing to read their
+    # bodies for: fetching them would mean ~1,172 PMC requests whose text can never reach
+    # a card, and would then deflate the coverage figure it is measured against.
     pmids = [r["pmid"] for r in conn.execute(
         f"""SELECT DISTINCT pmid FROM doc_topic WHERE topic_key IN ({','.join('?' * len(tks))})
-            ORDER BY pmid""", tks).fetchall()]
+            AND {db.not_control_only_sql('pmid')} ORDER BY pmid""", tks).fetchall()]
     if not pmids:
         conn.close()
         sys.exit(f"no abstracts stored for {', '.join(tks)} - run `cora ingest` first")
@@ -459,14 +462,23 @@ def _print_comparators(conn, tks: list[str]) -> None:
         print("\ncomparators: none for these topics - their enrichment cannot be computed")
         return
     print("\ncomparators (animals WITHOUT the trait; counted, never quoted as evidence)")
+    marks = ",".join("?" * len(tks))
+
+    def papers(key: str) -> int:
+        # Scoped to the enabled topics, like every other count here: rat's aging papers
+        # are not evidence about how much hibernation literature Cora holds for it.
+        return conn.execute(
+            f"""SELECT COUNT(DISTINCT s.pmid) AS n FROM doc_species s
+                JOIN doc_topic t ON t.pmid = s.pmid
+                WHERE s.species_key = ? AND t.topic_key IN ({marks})""",
+            [key] + list(tks),
+        ).fetchone()["n"]
+
+    counts = {key: papers(key) for key in ctl}
     for key in ctl:
         sp = config.SPECIES[key]
-        n = db.count_control_docs(conn, tks) and conn.execute(
-            "SELECT COUNT(DISTINCT pmid) AS n FROM doc_species WHERE species_key = ?", (key,)
-        ).fetchone()["n"]
-        print(f"  {sp.name:<16}{n or 0:>6} papers  {sp.control_reason}")
-    missing = [k for k in ctl if not conn.execute(
-        "SELECT 1 FROM doc_species WHERE species_key = ? LIMIT 1", (k,)).fetchone()]
+        print(f"  {sp.name:<16}{counts[key]:>6} papers  {sp.control_reason}")
+    missing = [k for k in ctl if not counts[k]]
     if missing:
         print(f"  not fetched yet: {', '.join(missing)} - run "
               f"`cora ingest --topic {tks[0]} --species {missing[0]}`")

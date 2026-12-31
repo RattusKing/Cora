@@ -392,18 +392,25 @@ def get_docs(
     return [_row_to_doc(r) for r in conn.execute(q, args).fetchall()]
 
 
-def docs_by_pmid(conn: sqlite3.Connection, pmids: list[str], fulltext: bool = True) -> dict[str, dict]:
+def docs_by_pmid(conn: sqlite3.Connection, pmids: list[str], fulltext: bool = True,
+                 include_controls: bool = False) -> dict[str, dict]:
     """The documents behind a set of PMIDs, with their stored full-text sections.
 
     Full text is attached by default because the citation gate reads this dict: leaving it
     off would silently narrow what a quote can be checked against, and a quote the gate
     cannot see is a quote the gate deletes. Pass `fulltext=False` only where the body text
     genuinely is not wanted (a listing, say) and the gate is not involved.
+
+    Comparator-only papers are excluded by default, because the gate reads this dict: the
+    gate would otherwise happily verify a quote from a mouse paper as evidence about a
+    bowhead whale, which is the worst thing comparators could cause. The PMID then reads
+    as absent from the corpus, which for the purpose of citing it is exactly what it is.
     """
     if not pmids:
         return {}
     marks = ",".join("?" * len(pmids))
-    rows = conn.execute(f"{_DOC_SELECT} WHERE d.pmid IN ({marks})", list(pmids)).fetchall()
+    ctl = "" if include_controls else _not_control_only().replace("pmid IN", "d.pmid IN", 1)
+    rows = conn.execute(f"{_DOC_SELECT} WHERE d.pmid IN ({marks}){ctl}", list(pmids)).fetchall()
     docs = {r["pmid"]: _row_to_doc(r) for r in rows}
     if fulltext and docs:
         for pmid, secs in sections_by_pmid(conn, list(docs)).items():
@@ -479,6 +486,18 @@ def fulltext_rows(conn: sqlite3.Connection, pmids: list[str] | None = None) -> d
     return {r["pmid"]: dict(r) for r in rows}
 
 
+def not_control_only_sql(column: str = "pmid") -> str:
+    """The same filter as `_not_control_only`, for a query that names its pmid column.
+
+    Exported so every path that can hand text to a model - retrieval, the passage index,
+    the gate - uses one definition of "quotable", rather than three that can drift apart.
+    """
+    frag = _not_control_only()
+    if not frag:
+        return "1"
+    return frag.replace(" AND pmid IN", f"{column} IN", 1).strip()
+
+
 def _not_control_only() -> str:
     """SQL fragment keeping papers that are about at least one panel species.
 
@@ -546,7 +565,7 @@ def count_docs(conn: sqlite3.Connection, topic_keys: list[str] | None = None,
         marks = ",".join("?" * len(topic_keys))
         return conn.execute(
             f"SELECT COUNT(DISTINCT pmid) AS n FROM doc_topic WHERE topic_key IN ({marks})"
-            + ctl.replace(" AND pmid IN", " AND pmid IN", 1),
+            + ctl,
             list(topic_keys),
         ).fetchone()["n"]
     return conn.execute(f"SELECT COUNT(*) AS n FROM docs WHERE 1{ctl}").fetchone()["n"]

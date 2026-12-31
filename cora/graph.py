@@ -528,6 +528,9 @@ def enrichment(
         rows[m] = {
             "mechanism": m,
             "bound": bound,
+            # A 38x that rests on one comparator paper is a real difference measured
+            # coarsely: at this sample size one paper either way moves it by a third.
+            "imprecise": ratio is not None and b_ < 5,
             "controls": sorted(ctl),
             "control_names": [config.SPECIES[k].name for k in sorted(ctl) if k in config.SPECIES],
             "panel_papers_with": a_, "panel_papers": n_panel,
@@ -687,6 +690,26 @@ def converge(
                 "enrichment_unavailable": enr.get("unavailable"),
             }
         )
+    # A mechanism studied in ordinary animals and NOWHERE in the panel is the largest
+    # depletion the corpus can show, and it has no panel findings, so nothing above emits
+    # a row for it and every report silently dropped it. It is real information - "this is
+    # what mouse aging research is about, and nobody has looked for it in a long-lived
+    # animal" - and on the aging corpus it is the kind of gap worth seeing.
+    seen = {r["mechanism"] for r in rows}
+    for mech, e in sorted(enr["rows"].items()):
+        if mech in seen or not e["control_papers_with"] or e["panel_papers_with"]:
+            continue
+        rows.append({
+            "mechanism": mech, "label": MECHANISMS[mech]["label"],
+            "species": [], "supporting_species": [], "n_species": 0,
+            "lineages": [], "n_lineages": 0, "panel_lineages": len({_lineage(sp, rank) for sp in panel}),
+            "panel_species": len(panel), "lineage_proxy": rank,
+            "n_primary_findings": 0, "n_negative": 0, "n_review_mentions": 0,
+            "direction_consistency": None, "p_perm": None, "topics": tks,
+            "docs_per_species": {}, "best": {},
+            "enrichment": e, "enrichment_unavailable": enr.get("unavailable"),
+            "panel_absent": True,
+        })
     rows.sort(key=lambda r: (-r["n_lineages"], r["p_perm"] if r["p_perm"] is not None else 1.0, -r["n_primary_findings"]))
     return rows
 
@@ -731,7 +754,10 @@ def card_convergence(conn, pattern: str, rows: list[dict] | None = None, topic_k
     out = []
     for r in rows:
         if r["mechanism"] in keys:
-            out.append({k: r[k] for k in ("mechanism", "label", "supporting_species", "n_species", "lineages", "n_lineages", "n_primary_findings", "n_negative", "n_review_mentions", "direction_consistency", "p_perm", "lineage_proxy", "topics", "panel_lineages")})
+            # `enrichment` is in this list deliberately: it is the number the card shows.
+            # Without it the card prints bare species and lineage counts with no
+            # statistical qualification at all, which is weaker than what it replaced.
+            out.append({k: r[k] for k in ("mechanism", "label", "supporting_species", "n_species", "lineages", "n_lineages", "n_primary_findings", "n_negative", "n_review_mentions", "direction_consistency", "p_perm", "lineage_proxy", "topics", "panel_lineages", "enrichment", "enrichment_unavailable", "panel_species")})
     return out
 
 
@@ -769,6 +795,8 @@ def render_enrichment(rows: list[dict], width: int = 96) -> str:
         # beside it without this would read as a cross-species pattern.
         flag = "  one species only" if n_sp == 1 else ("" if e["q"] < 0.05 else "  n.s.")
         shown = f"{e['enrichment']:.2f}x" if e["bound"] != "at least" else f">={e['enrichment']:.1f}x"
+        if e.get("imprecise"):
+            shown = "~" + shown
         return (f"{r['mechanism']:<22}{e['panel_rate']:>8.1f}{e['control_rate']:>7.1f}"
                 f"{shown:>9}{e['q']:>8.3f}{n_sp:>7}/{r.get('panel_species') or n_sp:<2}"
                 f"{r['n_lineages']:>4}{flag}")
@@ -780,6 +808,9 @@ def render_enrichment(rows: list[dict], width: int = 96) -> str:
     if absent:
         out.append(f"not mentioned on either side (no rate to compare): "
                    f"{', '.join(r['mechanism'] for r in absent)}")
+    if any(r["enrichment"].get("imprecise") for r in measured):
+        out.append("~ = rests on fewer than 5 comparator papers, so the ratio is coarse "
+                   "(the q-value still holds)")
     out.append("q = Benjamini-Hochberg adjusted across this topic's mechanisms; a mechanism is "
                "counted once per paper")
     import textwrap

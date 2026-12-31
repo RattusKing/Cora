@@ -204,7 +204,10 @@ function renderCard(row) {
     <div class="meta" style="margin-top:6px"><span class="band">${esc(c.evidence_band.label)}</span>
       <span class="band">gate ${c.gate.n_passed}/${c.gate.n_items}</span>
       ${c.flags.map(f=>`<span class="band flag">${esc(f)}</span>`).join('')}</div>
-    ${(c.convergence||[]).slice(0,2).map(cv => `<div class="meta"><b>conv:</b> ${esc(cv.label)}: ${cv.n_species} species · ${cv.n_lineages} lineages (${esc(cv.lineages.join(', '))})${cv.p_perm != null ? ' · p_perm ' + cv.p_perm.toFixed(2) : ''}${cv.n_negative ? ' · ' + cv.n_negative + ' negative' : ''}</div>`).join('')}
+    ${(c.convergence||[]).slice(0,2).map(cv => `<div class="meta"><b>conv:</b> ${esc(cv.label)}: ${cv.n_species} species · ${cv.n_lineages} lineages (${esc(cv.lineages.join(', '))})${cv.enrichment ? (cv.enrichment.enrichment == null
+        ? ` · not mentioned in ${esc((cv.enrichment.control_names||[]).join(', '))} either`
+        : ` · ${cv.enrichment.bound ? 'at least ' : ''}${cv.enrichment.imprecise ? '~' : ''}${cv.enrichment.enrichment}x ${cv.enrichment.direction === 'over' ? 'more' : 'LESS'} common than in ${esc((cv.enrichment.control_names||[]).join(', '))} (${cv.enrichment.panel_rate}% vs ${cv.enrichment.control_rate}%, q=${Number(cv.enrichment.q).toFixed(3)})${cv.enrichment.q >= 0.05 ? ', not significant' : ''}`)
+      : (cv.enrichment_unavailable ? ' · not compared: ' + esc(cv.enrichment_unavailable) : '')}${cv.n_negative ? ' · ' + cv.n_negative + ' negative' : ''}</div>`).join('')}
     ${pc ? (pc.passed
         ? `<div class="meta">check: pass (${esc(pc.judge_model || 'mechanical only')})${pc.judged ? ` supported=${esc(pc.supported)} strength=${esc(pc.strength)}` : ''}${pc.retried ? ' · pattern rewritten once' : ''}</div>`
         : `<div class="meta dropped">check FAIL [${esc(pc.reason)}]: ${esc(pc.rationale)}</div>`) : ''}

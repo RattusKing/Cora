@@ -378,9 +378,16 @@ GRAPH_PERMUTATIONS = int(os.environ.get("CORA_GRAPH_PERMUTATIONS", "200"))
 
 # How many papers to store per comparator species. Mouse crossed with the aging terms is
 # tens of thousands against a panel of a few hundred, so comparators are sampled rather
-# than fetched whole. 400 per species puts a few hundredths of a percent of sampling noise
-# on a rate, which is far below the effect sizes worth reporting (cancer resistance came
-# out around 14x), while keeping a full comparator fetch to a couple of minutes.
+# than fetched whole.
+#
+# What 400 per species buys, stated honestly: at a 1% rate the binomial standard error on
+# that rate is about 0.5 PERCENTAGE POINTS, not the "few hundredths of a percent" an
+# earlier version of this comment claimed. That is the same size as the comparator rates
+# the enrichment table reports (0.1% to 0.5%, i.e. one to six papers out of ~1,200), so
+# the Fisher test still controls whether a difference is real, but the point estimates for
+# the rarest mechanisms are coarse. `enrichment` therefore marks any ratio resting on
+# fewer than five comparator papers as imprecise rather than printing it bare. Raise this
+# with CORA_CONTROL_SAMPLE to tighten them; the fetch time scales with it.
 CONTROL_SAMPLE = int(os.environ.get("CORA_CONTROL_SAMPLE", "400"))
 
 # --- paths ---------------------------------------------------------------

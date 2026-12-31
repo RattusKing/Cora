@@ -365,7 +365,7 @@ never calls a model, and does four things:
 On the aging corpus — 669 panel papers against 1,172 comparator papers (mouse, rat, fruit
 fly), each mechanism counted once per paper, q Benjamini-Hochberg adjusted across all 18:
 
-| Mechanism | Panel | Comparators | | q |
+| Mechanism | Panel | Comparators | Enrichment | q |
 |---|---|---|---|---|
 | hyaluronan | 3.3% | 0.1% | **38.5×** | 0.0000 |
 | cancer resistance | 13.6% | 0.5% | **26.6×** | 0.0000 |

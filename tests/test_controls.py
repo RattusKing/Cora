@@ -139,8 +139,6 @@ def test_enrichment_counts_papers_and_reports_both_directions(fresh):
     quiet = e["rows"]["telomere"]
     assert quiet["enrichment"] is None and quiet["direction"] == "absent" and quiet["q"] == 1.0
 
-    # Present in the panel and nowhere in the comparators: a lower bound, labelled.
-    _seed_one(conn_for(e), "telomere") if False else None
 
 
 def test_a_mechanism_commoner_in_ordinary_animals_is_reported_as_depleted(fresh):
@@ -271,7 +269,8 @@ def test_comparators_are_sampled_uniformly_not_by_recency(monkeypatch):
     from cora import ingest
 
     universe = [str(900000 + i) for i in range(5000)]
-    monkeypatch.setattr(ingest, "esearch", lambda term, retmax=10000: list(universe))
+    monkeypatch.setattr(ingest, "esearch",
+                        lambda term, retmax=10000, pages=1: list(universe))
     seen: list[list[str]] = []
     monkeypatch.setattr(ingest, "fetch_docs",
                         lambda pmids, tag, log=None: seen.append(list(pmids)) or [])
@@ -280,6 +279,7 @@ def test_comparators_are_sampled_uniformly_not_by_recency(monkeypatch):
                                 sample=400, log=lambda *a: None)
     got = seen[0]
     assert len(got) == 400 and out["sampled_from"] == 5000
+    assert ingest.esearch.__defaults__ is not None
     newest = set(universe[-400:])
     assert len(newest & set(got)) < 120, "the sample is clustered at the recent end"
 
@@ -344,3 +344,150 @@ def test_a_mechanism_absent_from_both_sides_has_no_ratio(fresh):
     absent = [m for m, r in rows.items() if r["enrichment"] is None]
     assert "telomere" in absent and "dna_repair" not in absent
     assert all(rows[m]["direction"] == "absent" and rows[m]["q"] == 1.0 for m in absent)
+
+
+def test_the_comparator_universe_is_not_truncated_at_one_request(monkeypatch):
+    """PubMed caps one esearch at 10,000 ids. Sampling from a single request is uniform
+    over the 10,000 NEWEST papers, which is the bias the sampling exists to remove; the
+    stored manifest showed `sampled_from 9999` for both mouse and rat.
+    """
+    from cora import ingest
+
+    pages_asked: list[int] = []
+
+    def fake_get(url):
+        import urllib.parse as up
+        q = up.parse_qs(up.urlparse(url).query)
+        start = int(q["retstart"][0])
+        pages_asked.append(start)
+        ids = [str(800000 + start + i) for i in range(min(10000, 23456 - start))]
+        return __import__("json").dumps({"esearchresult": {"count": "23456", "idlist": ids}}).encode()
+
+    monkeypatch.setattr(ingest, "_get", fake_get)
+    monkeypatch.setattr(ingest.time, "sleep", lambda *a: None)
+    got = ingest.esearch("term", pages=5)
+    assert len(got) == 23456, "the universe was truncated at one request"
+    assert pages_asked == [0, 10000, 20000]
+    assert ingest.esearch.last_total == 23456
+
+    one = ingest.esearch("term")
+    assert len(one) == 10000 and ingest.esearch.last_total == 23456, \
+        "a single page must still report the true size of the matching set"
+
+
+# --- the leak paths an independent review found, each tested at its own entry point ----
+
+def test_the_connector_cannot_quote_a_comparator_paper_onto_a_card(fresh):
+    """Found by review: `submit_card` resolved PMIDs through a path with no comparator
+    filter, so the gate verified a mouse quote as evidence about a bowhead whale and
+    returned `gated` with `quotes_verified: 1`. Testing `db.get_docs` alone missed it.
+    """
+    from cora import connect
+
+    _seed(fresh, panel_hits=5, control_hits=5)
+    fresh.execute("UPDATE docs SET abstract = ? WHERE pmid = 'c0'",
+                  ("Telomere maintenance in this mouse strain was unchanged with age. " * 3,))
+    fresh.commit()
+    out = connect.submit_card(
+        fresh, query="telomere maintenance",
+        pattern="Telomere maintenance recurs across the panel",
+        evidence=[{"pmid": "c0", "quote": "Telomere maintenance in this mouse strain was unchanged with age."}],
+        objection="Could be an artefact of the panel.",
+        desk_check="Check the qPCR protocol and the age of the animals.",
+    )
+    assert out["status"] == "ungrounded", "a comparator quote was accepted onto a card"
+    assert out["gate"]["quotes_verified"] == 0 and out["gate"]["quotes_deleted"] == 1
+
+
+def test_passage_search_cannot_return_a_comparator_passage(fresh):
+    """Also found by review: `search_passages` went to `fulltext_section` directly, so it
+    returned comparator body text ready to quote while `search` was safe."""
+    from cora import retrieve
+
+    _seed(fresh, panel_hits=5, control_hits=5)
+    for pmid in ("p0", "c0"):
+        fresh.execute(
+            """INSERT INTO fulltext_section (pmid, ord, kind, path, text)
+               VALUES (?, 0, 'methods', 'Methods', ?)""",
+            (pmid, "Telomere length was measured by qPCR in group housed animals."),
+        )
+    fresh.commit()
+    idx = retrieve.build_passage_index(fresh, topic_keys=["aging"])
+    assert {p["pmid"] for p in idx.passages} == {"p0"}, "a comparator passage was indexed"
+    hits = idx.search("telomere qPCR", k=10)
+    assert hits and {h["pmid"] for h, _ in hits} == {"p0"}, \
+        "a comparator passage reached retrieval"
+    assert not retrieve.build_passage_index(
+        fresh, topic_keys=["aging"], species_keys=["mouse"]).passages
+
+
+def test_a_card_actually_shows_the_enrichment(fresh):
+    """The number has to survive `card_convergence`, which copies a whitelist of keys: it
+    omitted enrichment, so the card printed species and lineage counts with no
+    statistical qualification at all - weaker than the p_perm line it replaced."""
+    from cora.card import render_tight
+
+    _seed(fresh, panel_hits=25, control_hits=2)
+    rows = graph.card_convergence(fresh, "DNA repair recurs across the panel",
+                                  topic_keys=["aging"])
+    assert rows and rows[0]["enrichment"], "card_convergence dropped the enrichment"
+
+    # Built through the real submission path, so the card is shaped as the code shapes it.
+    from cora import connect
+    fresh.execute("UPDATE docs SET abstract = ? WHERE pmid = 'p0'",
+                  ("Enhanced DNA repair capacity was observed in this species. " * 3,))
+    fresh.commit()
+    out = connect.submit_card(
+        fresh, query="dna repair",
+        pattern="DNA repair recurs across the panel",
+        evidence=[{"pmid": "p0", "quote": "Enhanced DNA repair capacity was observed in this species."}],
+        objection="Could reflect what is studied rather than what is true.",
+        desk_check="Check the assay and the comparison group.",
+    )
+    assert out["status"] != "ungrounded", f"the panel quote did not verify: {out}"
+    from cora import ledger
+    card = ledger.get(fresh, out["id"])
+    pmids = [i.pmid for i in card.draft.evidence]
+    text = render_tight(card, db.docs_by_pmid(fresh, pmids))
+    assert "vs ctl" in text, f"the card shows no enrichment: {text[:400]}"
+    assert "p_perm" not in text, "the saturated breadth p is back on the card"
+
+
+def test_full_text_is_not_fetched_for_comparator_papers(fresh):
+    """They are counted, never quoted, so fetching ~1,172 PMC bodies for them would be
+    wasted requests whose text can never appear on a card."""
+    _seed(fresh, panel_hits=5, control_hits=5)
+    marks = ",".join("?" * 1)
+    pmids = [r["pmid"] for r in fresh.execute(
+        f"""SELECT DISTINCT pmid FROM doc_topic WHERE topic_key IN ({marks})
+            AND {db.not_control_only_sql('pmid')} ORDER BY pmid""", ["aging"]).fetchall()]
+    assert len(pmids) == 50 and all(p.startswith("p") for p in pmids)
+
+
+def test_a_mechanism_studied_only_in_ordinary_animals_still_appears(fresh):
+    """The largest depletion the corpus can show has no panel findings, so nothing emitted
+    a row for it and every report dropped it silently."""
+    _seed(fresh, panel_hits=10, control_hits=0)
+    for i in range(40):
+        fresh.execute(
+            """INSERT OR IGNORE INTO findings (pmid, species_key, mechanism, hallmarks, tier,
+               direction, evidence_type, quote, extractor, created_at)
+               VALUES (?,'mouse','senescence','[]','association','up','primary','q','lexicon-v1',?)""",
+            (f"c{i}", db.now_iso()),
+        )
+    fresh.commit()
+    rows = graph.converge(fresh, topic_keys=["aging"])
+    row = next((r for r in rows if r["mechanism"] == "senescence"), None)
+    assert row is not None and row["panel_absent"] and row["n_species"] == 0
+    assert row["enrichment"]["control_rate"] > 30 and row["enrichment"]["q"] < 0.001
+    assert "senescence" in graph.render_enrichment(rows)
+
+
+def test_a_ratio_resting_on_almost_no_comparator_papers_says_so(fresh):
+    """At 400 papers a species the binomial error on a 1% rate is ~0.5 points, so a 38x
+    built on one comparator paper is a real difference measured coarsely."""
+    _seed(fresh, panel_hits=25, control_hits=1)
+    row = graph.enrichment(fresh, ["aging"])["rows"]["dna_repair"]
+    assert row["imprecise"] and row["control_papers_with"] == 1
+    text = graph.render_enrichment(graph.converge(fresh, topic_keys=["aging"]))
+    assert "~" in text and "fewer than 5 comparator papers" in text

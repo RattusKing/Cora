@@ -267,7 +267,10 @@ function render() {
         A new verdict replaces it on the card; both are kept.</div>` : '';
   const conv = (c.convergence||[]).slice(0,3).map(cv =>
     `<div class="meta">${esc(cv.label)}: ${cv.n_species} species · ${cv.n_lineages} lineages
-     ${cv.p_perm != null ? '· p ' + Number(cv.p_perm).toFixed(2) : ''}
+     ${cv.enrichment ? (cv.enrichment.enrichment == null
+        ? ` · not mentioned in ${esc((cv.enrichment.control_names||[]).join(', '))} either`
+        : ` · ${cv.enrichment.bound ? 'at least ' : ''}${cv.enrichment.imprecise ? '~' : ''}${cv.enrichment.enrichment}x ${cv.enrichment.direction === 'over' ? 'more' : 'LESS'} common than in ${esc((cv.enrichment.control_names||[]).join(', '))} (${cv.enrichment.panel_rate}% vs ${cv.enrichment.control_rate}%, q=${Number(cv.enrichment.q).toFixed(3)})${cv.enrichment.q >= 0.05 ? ', not significant' : ''}`)
+      : (cv.enrichment_unavailable ? ' · not compared: ' + esc(cv.enrichment_unavailable) : '')}
      ${cv.n_negative ? '· ' + cv.n_negative + ' negative' : ''}</div>`).join('');
 
   $('#main').innerHTML = `
