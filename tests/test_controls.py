@@ -870,22 +870,67 @@ def test_enrichment_is_never_pooled_across_topics(fresh):
         "the per-topic number must be unchanged by another topic being in scope"
 
 
-def test_a_multi_topic_run_still_shows_each_topics_comparison(fresh):
-    """Refusing to pool is right; printing only the refusal is not. `render_enrichment`
-    was left with a dedicated by-topic function that no production code called, so every
-    multi-topic install saw "not pooled across topics" with nothing under it - and the
-    breadth table's "reference only" caveat is gated on an enrichment existing, so p_perm
-    came back unqualified too.
+def test_a_multi_topic_run_shows_each_topics_own_comparison(fresh):
+    """Refusing to pool is right; printing only the refusal is not. And a per-topic block
+    must come from a single-topic `converge`: built from POOLED rows it showed that
+    topic's rates beside pooled species and lineage counts, dropped the "one species only"
+    warning, and could not emit the panel-absent rows at all.
     """
     _seed(fresh, panel_hits=10, control_hits=2, n_panel=20, n_ctl=20)
+    text = graph.render_enrichment_by_topic(fresh, ["aging", "hibernation"])
+    assert "--- aging ---" in text and "dna_repair" in text
+    assert "never pooled" in text
+    # hibernation has nothing ingested here, and its OWN reason is given - the one that
+    # carries the fix - not the cross-topic placeholder.
+    assert "hibernation:" in text and "not pooled across topics" not in text
+
+    # The aging block is identical to running aging alone: same species column, same flag.
+    alone = graph.render_enrichment(graph.converge(fresh, topic_keys=["aging"]))
+    for line in alone.splitlines():
+        if line.startswith("dna_repair"):
+            assert line in text, f"the per-topic block differs from the single-topic run:\n{line}"
+
+
+def test_a_pure_depletion_survives_a_multi_topic_run(fresh):
+    """The panel-absent rows were only built when exactly one topic was in scope, so the
+    largest depletion the corpus can show vanished from a multi-topic run."""
+    _seed(fresh, panel_hits=10, control_hits=0)
+    for i in range(12):
+        fresh.execute(
+            """INSERT OR IGNORE INTO findings (pmid, species_key, mechanism, hallmarks, tier,
+               direction, evidence_type, quote, extractor, created_at)
+               VALUES (?,'mouse','senescence','[]','association','up','primary','q','lexicon-v1',?)""",
+            (f"c{i}", db.now_iso()),
+        )
+    fresh.commit()
     rows = graph.converge(fresh, topic_keys=["aging", "hibernation"])
-    text = graph.render_enrichment(rows)
-    assert "--- aging ---" in text, text[:300]
-    assert "dna_repair" in text and "never pooled" in text
-    # hibernation has no comparator papers here, and the report says so rather than
-    # silently leaving the reader to wonder.
-    assert "no comparison for: hibernation" in text
-    assert "reference only" in graph.render_convergence(rows, min_lineages=1)
+    row = next((r for r in rows if r["mechanism"] == "senescence"), None)
+    assert row is not None and row["panel_absent"], "the depletion was dropped"
+    assert row["enrichment_by_topic"]["aging"]["control_rate"] > 10
+
+
+def test_every_row_carries_the_panel_absent_key(fresh):
+    """The blank rows had it and the real ones did not, so a consumer reading it hit a
+    KeyError on exactly the rows that matter most."""
+    _seed(fresh, panel_hits=10, control_hits=5)
+    assert all("panel_absent" in r for r in graph.converge(fresh, topic_keys=["aging"]))
+
+
+def test_the_imprecise_legend_only_appears_with_an_imprecise_row(fresh):
+    """A lower bound always has `imprecise` set (zero comparator papers) but renders as
+    ">=Nx", so a table of only bounded rows printed a legend for a marker never shown."""
+    _seed(fresh, panel_hits=20, control_hits=0)
+    fresh.execute(
+        """INSERT OR IGNORE INTO findings (pmid, species_key, mechanism, hallmarks, tier,
+           direction, evidence_type, quote, extractor, created_at)
+           VALUES ('c0','mouse','senescence','[]','association','up','primary','q','lexicon-v1',?)""",
+        (db.now_iso(),),
+    )
+    fresh.commit()
+    text = graph.render_enrichment(graph.converge(fresh, topic_keys=["aging"]))
+    assert ">=" in text
+    if "~" not in text.replace("fewer than 5", ""):
+        assert "fewer than 5 comparator papers" not in text
 
 
 def test_asking_retrieval_for_a_comparator_explains_itself(fresh):

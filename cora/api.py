@@ -311,12 +311,13 @@ def create_app(db_path: str | None = None, recheck_runner=None) -> FastAPI:
             c.close()
             return {"rows": [], "text": "no findings yet - run `cora graph build`", "findings": 0}
         try:
-            rows = graph.converge(c, min_tier=min_tier, perms=perms, topic_keys=topic)
+            tks = topics.resolve(topic, c)
+            rows = graph.converge(c, min_tier=min_tier, perms=perms, topic_keys=tks)
         except topics.TopicError as e:
             c.close()
             raise HTTPException(status_code=400, detail=str(e))
         out = {"rows": [r for r in rows if r["n_lineages"] >= min_lineages],
-               "enrichment_text": graph.render_enrichment(rows),
+               "enrichment_text": graph.render_enrichment_by_topic(c, tks, min_tier=min_tier, rows=rows),
                "text": graph.render_convergence(rows, min_lineages=min_lineages),
                "findings": graph.findings_count(c)}
         c.close()

@@ -268,6 +268,8 @@ function render() {
   const conv = (c.convergence||[]).slice(0,3).map(cv =>
     `<div class="meta">${esc(cv.label)}: ${cv.n_species} species · ${cv.n_lineages} lineages
      ${(!('enrichment' in cv)) ? (cv.p_perm != null ? ` · p_perm ${Number(cv.p_perm).toFixed(2)} (breadth only; this card predates the comparator panels)` : '')
+      : (!cv.enrichment && cv.enrichment_by_topic && Object.keys(cv.enrichment_by_topic).length)
+        ? Object.entries(cv.enrichment_by_topic).map(([tk, pe]) => ` · [${esc(tk)}] ${pe.enrichment == null ? 'no rate to compare' : `${pe.bound ? 'at least ' : (pe.imprecise ? 'about ' : '')}${pe.enrichment}x ${pe.direction === 'over' ? 'more common than' : (pe.direction === 'under' ? 'LESS common than' : 'as common as')} in ${esc((pe.control_names||[]).join(', '))} (q=${Number(pe.q).toFixed(3)})`}`).join('')
       : cv.enrichment ? (cv.enrichment.enrichment == null
         ? ` · not mentioned in ${esc((cv.enrichment.control_names||[]).join(', '))} either`
         : ` · ${cv.enrichment.bound ? 'at least ' : ''}${cv.enrichment.imprecise ? '~' : ''}${cv.enrichment.enrichment}x ${cv.enrichment.direction === 'over' ? 'more common than' : (cv.enrichment.direction === 'under' ? 'LESS common than' : 'as common as')} in ${esc((cv.enrichment.control_names||[]).join(', '))} (${cv.enrichment.panel_rate}% vs ${cv.enrichment.control_rate}%, q=${Number(cv.enrichment.q).toFixed(3)})${cv.enrichment.q >= 0.05 ? ', not significant' : ''}`)

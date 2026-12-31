@@ -733,6 +733,8 @@ def converge(
                 "enrichment_unavailable": enr.get("unavailable"),
                 "enrichment_by_topic": {tk: e["rows"].get(mech) for tk, e in enr_by_topic.items()
                                         if e["rows"].get(mech)},
+                # Present on every row, so a consumer reading it cannot hit a KeyError.
+                "panel_absent": False,
             }
         )
     # A mechanism studied in ordinary animals and NOWHERE in the panel is the largest
@@ -761,7 +763,12 @@ def converge(
         "direction_consistency": None, "p_perm": None, "topics": tks,
         "docs_per_species": {}, "best": {}, "panel_absent": False,
     })
-    absent_source = enr["rows"] or (enr_by_topic[tks[0]]["rows"] if len(tks) == 1 else {})
+    # Built from whichever topic has the comparison, so a pure depletion is not dropped
+    # just because several topics are in scope.
+    absent_source: dict[str, dict] = {}
+    for one in enr_by_topic.values():
+        for mech, e in one["rows"].items():
+            absent_source.setdefault(mech, e)
     for mech, e in sorted(absent_source.items()):
         # Either a pure depletion (comparators only) or absent from both sides; both are
         # real information and neither has a panel finding to emit a row from.
@@ -830,10 +837,42 @@ def card_convergence(conn, pattern: str, rows: list[dict] | None = None, topic_k
     return out
 
 
-def render_enrichment_by_topic(conn, topic_keys: list[str], min_tier: str = "mention") -> str:
-    """Kept for callers that have a connection rather than rows; `render_enrichment` now
-    handles the multi-topic case itself."""
-    return render_enrichment(converge(conn, topic_keys=topic_keys, min_tier=min_tier))
+def render_enrichment_by_topic(conn, topic_keys: list[str] | None = None,
+                               min_tier: str = "mention", rows: list[dict] | None = None) -> str:
+    """The enrichment table(s): one per topic, each computed for that topic alone.
+
+    Pooling denominators across topics manufactures findings, so each topic is measured
+    against its own comparators. Each block is a full single-topic `converge`, so its
+    species and lineage columns, its "one species only" flag and its panel-absent rows all
+    belong to the topic in its heading.
+    """
+    from . import topics as topics_mod
+
+    tks = topics_mod.resolve(topic_keys, conn)
+    if len(tks) == 1:
+        return render_enrichment(rows if rows is not None
+                                 else converge(conn, topic_keys=tks, min_tier=min_tier))
+    out, missing = [], []
+    for tk in tks:
+        block = render_enrichment(converge(conn, topic_keys=[tk], min_tier=min_tier))
+        if block and "not compared against anything" not in block:
+            out += [f"--- {tk} ---", block, ""]
+        else:
+            # That topic's OWN reason, which carries the fix ("run `cora ingest --topic
+            # ... --species ...`"), never the cross-topic placeholder. A topic with no
+            # rows at all renders as "", so the reason is read from `enrichment` directly.
+            why = (block or "").replace("not compared against anything: ", "").strip()
+            if not why:
+                why = enrichment(conn, [tk], min_tier=min_tier).get(
+                    "unavailable") or "no comparison available"
+            missing.append(f"  {tk}: {why}")
+    if not out:
+        return "\n".join(["no topic in scope has a comparison yet:"] + missing)
+    head = ["each topic is compared against its own comparators; the panel:comparator "
+            "ratio differs per topic, so the rates are never pooled", ""]
+    if missing:
+        head = head[:1] + ["no comparison for:"] + missing + [""]
+    return "\n".join(head + out).rstrip()
 
 
 def _render_enrichment_by_topic_unused(conn, topic_keys: list[str], min_tier: str = "mention") -> str:
@@ -862,27 +901,11 @@ def render_enrichment(rows: list[dict], width: int = 96) -> str:
     multi-topic install printed the refusal and no tables at all. Handled here instead,
     because this is the function every surface already calls.
     """
-    topics_seen = sorted({tk for r in rows for tk in (r.get("enrichment_by_topic") or {})})
-    # Any topic that has a comparison gets its table, even when it is the only one of
-    # several enabled topics whose comparators are ingested: the alternative was printing
-    # "not pooled across topics" with nothing under it.
-    if topics_seen and not rows[0].get("enrichment"):
-        out = []
-        for tk in topics_seen:
-            block = _render_enrichment_one(
-                [{**r, "enrichment": (r.get("enrichment_by_topic") or {}).get(tk)}
-                 for r in rows if (r.get("enrichment_by_topic") or {}).get(tk)], width)
-            if block:
-                out += [f"--- {tk} ---", block, ""]
-        if out:
-            head = ["each topic is compared against its own comparators; the panel:comparator "
-                    "ratio differs per topic, so the rates are never pooled", ""]
-            missing = [tk for tk in sorted({t for r in rows for t in (r.get("topics") or [])})
-                       if tk not in topics_seen]
-            if missing:
-                head.insert(1, f"no comparison for: {', '.join(missing)} "
-                               f"(their comparator papers are not ingested)")
-            return "\n".join(head + out).rstrip()
+    # Single topic only. A per-topic block must come from a single-topic `converge`, not
+    # from pooled rows: the rates would be that topic's while the species, lineage and
+    # "one species only" columns stayed pooled, and the panel-absent rows - the largest
+    # depletion the corpus can show - are only built for a single-topic run. The surfaces
+    # call `render_enrichment_by_topic`, which does exactly that.
     return _render_enrichment_one(rows, width)
 
 
@@ -940,7 +963,8 @@ def _render_enrichment_one(rows: list[dict], width: int = 96) -> str:
     if absent:
         out.append(f"not mentioned on either side (no rate to compare): "
                    f"{', '.join(r['mechanism'] for r in absent)}")
-    if any(r["enrichment"].get("imprecise") for r in measured):
+    if any(r["enrichment"].get("imprecise") and r["enrichment"]["bound"] != "at least"
+           for r in measured):
         out.append("~ = rests on fewer than 5 comparator papers, so the ratio is coarse "
                    "(the q-value still holds)")
     out.append("q = Benjamini-Hochberg adjusted across this topic's mechanisms; a mechanism is "

@@ -542,8 +542,11 @@ def cmd_graph(args):
     elif args.graph_cmd == "converge":
         if graph.findings_count(conn) == 0:
             sys.exit("no findings yet - run `cora graph build` first")
-        rows = graph.converge(conn, min_tier=args.min_tier, perms=args.perms, extractor=args.extractor, topic_keys=_topics_or_exit(conn, args.topic))
-        enr = graph.render_enrichment(rows)
+        tks = _topics_or_exit(conn, args.topic)
+        rows = graph.converge(conn, min_tier=args.min_tier, perms=args.perms, extractor=args.extractor, topic_keys=tks)
+        # By topic: each block is its own single-topic comparison, so its species and
+        # lineage columns belong to the topic in its heading.
+        enr = graph.render_enrichment_by_topic(conn, tks, min_tier=args.min_tier, rows=rows)
         if enr:
             print(enr)
             print()
@@ -677,7 +680,10 @@ def _add_topic(conn, args):
         unknown_m = [m for m in mechs if m not in _graph_mechanisms()]
         if unknown_m:
             sys.exit(f"unknown mechanisms: {', '.join(unknown_m)}")
-        controls = _prompt_controls()
+        try:
+            controls = _prompt_controls()
+        except (EOFError, KeyboardInterrupt):
+            sys.exit("cancelled")
         try:
             spec = tp.custom_topic(key=key, name=name, question=question, terms=terms,
                                    species=species, mechanisms=mechs, controls=controls,
