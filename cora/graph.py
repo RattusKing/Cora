@@ -636,7 +636,16 @@ def converge(
     # Not `extractor`: enrichment needs one instrument on both sides, and the comparator
     # papers are only ever read by the lexicon. A card's evidence can come from the model;
     # a rate comparison cannot mix the two.
-    enr = enrichment(conn, tks, min_tier=min_tier)
+    # Per topic, always: pooling denominators across topics manufactures findings, but
+    # refusing a number outright left every multi-topic install with no statistic at all -
+    # and `render_convergence`'s "breadth is reference only" caveat is gated on there being
+    # one, so p_perm came back unqualified. Each row carries every topic's comparison.
+    enr_by_topic = {tk: enrichment(conn, [tk], min_tier=min_tier) for tk in tks}
+    enr = enr_by_topic[tks[0]] if len(tks) == 1 else _not_compared(
+        "not pooled across topics: each topic has its own panel, comparators and PubMed "
+        "query, so pooling their denominators biases every ratio. Each topic's own "
+        "comparison is reported separately."
+    )
 
     support: dict[str, dict[str, dict]] = defaultdict(lambda: defaultdict(lambda: {"primary": set(), "review": set(), "negative": set(), "directions": Counter(), "best": None}))
     positives: list[tuple[str, str]] = []  # (mechanism, species) for primary positive findings, one per finding
@@ -722,6 +731,8 @@ def converge(
                 # something: on a saturated panel it does not.
                 "enrichment": enr["rows"].get(mech),
                 "enrichment_unavailable": enr.get("unavailable"),
+                "enrichment_by_topic": {tk: e["rows"].get(mech) for tk, e in enr_by_topic.items()
+                                        if e["rows"].get(mech)},
             }
         )
     # A mechanism studied in ordinary animals and NOWHERE in the panel is the largest
@@ -731,9 +742,16 @@ def converge(
     # animal" - and on the aging corpus it is the kind of gap worth seeing.
     seen = {r["mechanism"] for r in rows}
     # Built from a real row where there is one, so the two shapes cannot drift apart.
-    template = {k: ([] if isinstance(v, list) else {} if isinstance(v, dict)
-                    else 0 if isinstance(v, int) and not isinstance(v, bool) else None)
-                for k, v in (rows[0].items() if rows else {}.items())}
+    # A fixed key list, not `rows[0]`: a topic with no panel findings at all leaves
+    # `rows` empty, and a template built from {} omitted three keys while the comment
+    # above promised every row has the same shape.
+    template = {k: None for k in (
+        "mechanism", "label", "hallmarks", "direction", "perms", "best",
+        "direction_consistency", "p_perm", "lineage_proxy")}
+    if rows:
+        template.update({k: ([] if isinstance(v, list) else {} if isinstance(v, dict)
+                             else 0 if isinstance(v, int) and not isinstance(v, bool) else None)
+                         for k, v in rows[0].items()})
     template.update({
         "species": {}, "supporting_species": [], "n_species": 0, "lineages": [],
         "n_lineages": 0, "panel_lineages": len({_lineage(sp, rank) for sp in panel}),
@@ -743,7 +761,8 @@ def converge(
         "direction_consistency": None, "p_perm": None, "topics": tks,
         "docs_per_species": {}, "best": {}, "panel_absent": False,
     })
-    for mech, e in sorted(enr["rows"].items()):
+    absent_source = enr["rows"] or (enr_by_topic[tks[0]]["rows"] if len(tks) == 1 else {})
+    for mech, e in sorted(absent_source.items()):
         # Either a pure depletion (comparators only) or absent from both sides; both are
         # real information and neither has a panel finding to emit a row from.
         if mech in seen or e["panel_papers_with"]:
@@ -755,6 +774,8 @@ def converge(
         blank.update({
             "mechanism": mech, "label": MECHANISMS[mech]["label"],
             "enrichment": e, "enrichment_unavailable": enr.get("unavailable"),
+            "enrichment_by_topic": {tk: r["rows"].get(mech) for tk, r in enr_by_topic.items()
+                                    if r["rows"].get(mech)},
             "panel_absent": True,
         })
         rows.append(blank)
@@ -805,11 +826,17 @@ def card_convergence(conn, pattern: str, rows: list[dict] | None = None, topic_k
             # `enrichment` is in this list deliberately: it is the number the card shows.
             # Without it the card prints bare species and lineage counts with no
             # statistical qualification at all, which is weaker than what it replaced.
-            out.append({k: r[k] for k in ("mechanism", "label", "supporting_species", "n_species", "lineages", "n_lineages", "n_primary_findings", "n_negative", "n_review_mentions", "direction_consistency", "p_perm", "lineage_proxy", "topics", "panel_lineages", "enrichment", "enrichment_unavailable", "panel_species")})
+            out.append({k: r[k] for k in ("mechanism", "label", "supporting_species", "n_species", "lineages", "n_lineages", "n_primary_findings", "n_negative", "n_review_mentions", "direction_consistency", "p_perm", "lineage_proxy", "topics", "panel_lineages", "enrichment", "enrichment_unavailable", "enrichment_by_topic", "panel_species")})
     return out
 
 
 def render_enrichment_by_topic(conn, topic_keys: list[str], min_tier: str = "mention") -> str:
+    """Kept for callers that have a connection rather than rows; `render_enrichment` now
+    handles the multi-topic case itself."""
+    return render_enrichment(converge(conn, topic_keys=topic_keys, min_tier=min_tier))
+
+
+def _render_enrichment_by_topic_unused(conn, topic_keys: list[str], min_tier: str = "mention") -> str:
     """One table per topic, because a pooled table across topics is not a valid number.
 
     `converge` can span topics; `enrichment` cannot pool them. So a multi-topic run shows
@@ -829,6 +856,37 @@ def render_enrichment_by_topic(conn, topic_keys: list[str], min_tier: str = "men
 
 
 def render_enrichment(rows: list[dict], width: int = 96) -> str:
+    """The enrichment table. With several topics in scope, one table per topic.
+
+    A dedicated `render_enrichment_by_topic` existed and nothing called it, so every
+    multi-topic install printed the refusal and no tables at all. Handled here instead,
+    because this is the function every surface already calls.
+    """
+    topics_seen = sorted({tk for r in rows for tk in (r.get("enrichment_by_topic") or {})})
+    # Any topic that has a comparison gets its table, even when it is the only one of
+    # several enabled topics whose comparators are ingested: the alternative was printing
+    # "not pooled across topics" with nothing under it.
+    if topics_seen and not rows[0].get("enrichment"):
+        out = []
+        for tk in topics_seen:
+            block = _render_enrichment_one(
+                [{**r, "enrichment": (r.get("enrichment_by_topic") or {}).get(tk)}
+                 for r in rows if (r.get("enrichment_by_topic") or {}).get(tk)], width)
+            if block:
+                out += [f"--- {tk} ---", block, ""]
+        if out:
+            head = ["each topic is compared against its own comparators; the panel:comparator "
+                    "ratio differs per topic, so the rates are never pooled", ""]
+            missing = [tk for tk in sorted({t for r in rows for t in (r.get("topics") or [])})
+                       if tk not in topics_seen]
+            if missing:
+                head.insert(1, f"no comparison for: {', '.join(missing)} "
+                               f"(their comparator papers are not ingested)")
+            return "\n".join(head + out).rstrip()
+    return _render_enrichment_one(rows, width)
+
+
+def _render_enrichment_one(rows: list[dict], width: int = 96) -> str:
     """The enrichment table: how much more often each mechanism appears than in comparators.
 
     This leads the report because it is the statistic that survived its own control
@@ -922,7 +980,7 @@ def render_convergence(rows: list[dict], min_lineages: int = 2) -> str:
     if not shown:
         lines.append(f"(no mechanism reaches {min_lineages} lineages)")
     lines.append(f"lineage = {rows[0]['lineage_proxy'] if rows else 'taxonomic class (coarse; no species tree yet)'}; p_perm = permutation null over shuffled mechanism labels; primary counts exclude reviews")
-    if rows and any(r.get("enrichment") for r in rows):
+    if rows and any(r.get("enrichment") or r.get("enrichment_by_topic") for r in rows):
         lines.append(
             "breadth is reference only: nearly every mechanism reaches the whole panel, so this "
             "test's null is saturated and p_perm sits near 0.5 whatever the biology. Read the "

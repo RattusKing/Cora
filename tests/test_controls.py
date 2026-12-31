@@ -871,10 +871,21 @@ def test_enrichment_is_never_pooled_across_topics(fresh):
 
 
 def test_a_multi_topic_run_still_shows_each_topics_comparison(fresh):
+    """Refusing to pool is right; printing only the refusal is not. `render_enrichment`
+    was left with a dedicated by-topic function that no production code called, so every
+    multi-topic install saw "not pooled across topics" with nothing under it - and the
+    breadth table's "reference only" caveat is gated on an enrichment existing, so p_perm
+    came back unqualified too.
+    """
     _seed(fresh, panel_hits=10, control_hits=2, n_panel=20, n_ctl=20)
-    text = graph.render_enrichment_by_topic(fresh, ["aging", "hibernation"])
-    assert "--- aging ---" in text and "--- hibernation ---" in text
-    assert "not pooled across topics" in text
+    rows = graph.converge(fresh, topic_keys=["aging", "hibernation"])
+    text = graph.render_enrichment(rows)
+    assert "--- aging ---" in text, text[:300]
+    assert "dna_repair" in text and "never pooled" in text
+    # hibernation has no comparator papers here, and the report says so rather than
+    # silently leaving the reader to wonder.
+    assert "no comparison for: hibernation" in text
+    assert "reference only" in graph.render_convergence(rows, min_lineages=1)
 
 
 def test_asking_retrieval_for_a_comparator_explains_itself(fresh):
@@ -901,3 +912,61 @@ def test_a_mechanism_absent_from_both_sides_reaches_the_report(fresh):
     text = graph.render_enrichment(rows)
     assert "not mentioned on either side" in text
     assert "telomere" in text
+
+
+# --- what a seventh review pass found -------------------------------------------------
+
+def test_a_card_spanning_topics_still_gets_a_number(fresh):
+    """Refusing to pool across topics made `card_convergence` store the refusal, so with
+    two topics enabled every new card said "not compared: ... the per-topic tables are
+    below" - on a card, which has no tables - and lost the number permanently."""
+    from cora.card import _enrichment_phrase
+
+    _seed(fresh, panel_hits=25, control_hits=5)
+    rows = graph.card_convergence(fresh, "DNA repair recurs across the panel",
+                                  topic_keys=["aging", "hibernation"])
+    assert rows, "no convergence rows at all"
+    per = rows[0].get("enrichment_by_topic") or {}
+    assert "aging" in per, rows[0].get("enrichment_unavailable")
+    assert "more common than" in _enrichment_phrase(per["aging"])
+
+
+def test_the_card_keeps_the_imprecise_marker(fresh):
+    """`render_enrichment` and both web views mark a coarse ratio; the card printed it
+    bare, contradicting the stated contract that such a ratio is never shown unqualified."""
+    from cora.card import _enrichment_phrase
+
+    _seed(fresh, panel_hits=25, control_hits=2)
+    e = graph.enrichment(fresh, ["aging"])["rows"]["dna_repair"]
+    assert e["imprecise"]
+    phrase = _enrichment_phrase(e)
+    assert phrase.startswith("about ") and "under 5 comparator papers" in phrase
+
+
+def test_q_is_not_rounded_before_it_is_compared(fresh):
+    """Every caller tests `q < 0.05`, and rounding to 4dp first turned a true 0.04996 into
+    exactly 0.05 - flipping a significant row to "not significant"."""
+    q = stats.benjamini_hochberg({"a": 0.04996})["a"]
+    assert q < 0.05, f"q was rounded up to {q} and the row would read n.s."
+    assert f"{q:.3f}" == "0.050", "renderers still round for display"
+
+
+def test_cora_ask_explains_a_comparator_too(fresh):
+    """`ask` is a retrieval path as much as `search` is, and gave the one misleading
+    message this PR had already fixed for the connector."""
+    from cora import generate
+
+    _seed(fresh, panel_hits=5, control_hits=5)
+    with pytest.raises(generate.NoEvidence, match="comparator"):
+        generate.ask(fresh, "dna repair", species_keys=["mouse"])
+
+
+def test_the_blank_row_template_is_complete_without_any_panel_findings(fresh):
+    """The template was derived from `rows[0]`, so a topic with no panel findings at all
+    started from {} and produced rows missing three keys - while the comment promised
+    every row has the same shape."""
+    _seed(fresh, panel_hits=0, control_hits=20, n_panel=50, n_ctl=100)
+    rows = graph.converge(fresh, topic_keys=["aging"])
+    assert rows, "the depletion rows vanished"
+    for key in ("hallmarks", "direction", "perms", "best", "p_perm", "lineage_proxy"):
+        assert key in rows[0], f"{key} missing from a blank row"

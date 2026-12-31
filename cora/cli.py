@@ -84,6 +84,26 @@ def cmd_init(args):
     conn.close()
 
 
+def _prompt_controls(default_hint: str = "mouse, rat") -> list[str]:
+    """Ask for comparators when adding a topic interactively.
+
+    Without this, a topic created the documented way got `controls=()` and `enrichment`
+    answered "this topic has no comparator species" for ever - leaving it with only the
+    breadth statistic this feature exists to replace.
+    """
+    print("\ncomparator species: animals WITHOUT the trait, asked the same question.")
+    print("  They are counted against the panel and never quoted as evidence. Without")
+    print("  them Cora can only report breadth, which is close to uninformative.")
+    print(f"  available: {', '.join(sorted(config.CONTROL_SPECIES))}  (e.g. {default_hint})")
+    raw = input("  comparators (comma-separated, blank for none): ").strip()
+    keys = [k.strip() for k in raw.split(",") if k.strip()]
+    bad = [k for k in keys if k not in config.CONTROL_SPECIES]
+    if bad:
+        sys.exit(f"not comparator species: {', '.join(bad)} "
+                 f"(known: {', '.join(sorted(config.CONTROL_SPECIES))})")
+    return keys
+
+
 def _validate_species(keys):
     # Comparators are accepted here. `cora ingest --topic aging --species mouse` is the
     # command `recheck` tells the user to run to re-sample one, and `cora setup` and
@@ -598,13 +618,21 @@ def cmd_topics(args):
 
     print(topics.render_picker(registry, enabled=db.enabled_topics(conn), counts=counts))
     for key, t in registry.items():
-        pairs = topics.pairs([key], None, conn)
+        # Panel pairs against a panel count: mixing in comparator pairs printed
+        # "species 8 (11/11 ingested)", the same mismatch fixed in the API and connector.
         have = db.ingested_pairs(conn)
+        pairs = topics.pairs([key], None, conn, controls=False)
         n_ready = sum(1 for p in pairs if p in have)
+        ctl_pairs = [p for p in topics.pairs([key], None, conn) if p[1] in config.CONTROL_SPECIES]
+        n_ctl_ready = sum(1 for p in ctl_pairs if p in have)
         lineages = len({config.SPECIES_PHYLUM.get(s) if t.lineage_rank == "phylum" else config.SPECIES_CLASS.get(s) for s in t.species})
         print(f"\n{key}  [{t.status}{'' if t.builtin else ', custom'}]  {t.name}")
         print(f"  question    {t.question}")
         print(f"  species     {len(t.species)} ({n_ready}/{len(pairs)} ingested): {', '.join(t.species)}")
+        # Shown, because a topic's comparators are half of what its enrichment rests on and
+        # `cora topics` never mentioned them at all.
+        print(f"  comparators {len(t.controls)} ({n_ctl_ready}/{len(ctl_pairs)} ingested): "
+              + (", ".join(t.controls) or "none - no enrichment can be computed"))
         print(f"  lineages    {lineages} distinct {t.lineage_rank}-level lineage{'s' if lineages != 1 else ''} in the panel"
               + ("  (convergence across lineages cannot be informative here)" if lineages < 2 else ""))
         print(f"  mechanisms  {len(t.mechanisms)}: {', '.join(t.mechanisms)}")
@@ -649,8 +677,13 @@ def _add_topic(conn, args):
         unknown_m = [m for m in mechs if m not in _graph_mechanisms()]
         if unknown_m:
             sys.exit(f"unknown mechanisms: {', '.join(unknown_m)}")
+        controls = _prompt_controls()
         try:
-            spec = tp.custom_topic(key=key, name=name, question=question, terms=terms, species=species, mechanisms=mechs)
+            spec = tp.custom_topic(key=key, name=name, question=question, terms=terms,
+                                   species=species, mechanisms=mechs, controls=controls,
+                                   control_note=("" if not controls else
+                                                 "Comparators chosen when this topic was added; "
+                                                 "say here what the comparison cannot settle."))
         except tp.TopicError as e:
             sys.exit(str(e))
 

@@ -78,5 +78,8 @@ def benjamini_hochberg(pvalues: dict[str, float]) -> dict[str, float]:
     for rank in range(m, 0, -1):
         key, p = items[rank - 1]
         running = min(running, min(1.0, p * m / rank))
-        out[key] = round(running, 4)
+        # Unrounded: every caller compares this to 0.05, and rounding first turned a true
+        # q of 0.04996 into exactly 0.05, flipping the row to "not significant". Renderers
+        # round when they print.
+        out[key] = running
     return out

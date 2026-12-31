@@ -26,6 +26,17 @@ def ask(
     topic_keys: list[str] | None = None,
 ) -> Card:
     topic_keys = topics.resolve(topic_keys, conn)
+    # `cora ask --species mouse` is a retrieval path: a comparator is counted against the
+    # panel and never quoted, so `get_docs` strips it and the caller was told "no abstracts
+    # matched ... run `cora setup`" - advice that cannot help, against 1,144 mouse papers.
+    asked_ctl = [s for s in (species_keys or ()) if s in config.CONTROL_SPECIES]
+    if asked_ctl:
+        raise NoEvidence(
+            f"{', '.join(asked_ctl)} "
+            f"{'is a comparator' if len(asked_ctl) == 1 else 'are comparators'} - counted "
+            "against the panel, never quoted as evidence, so there is nothing to retrieve. "
+            "Use `cora graph converge` to see what the comparison says."
+        )
     species_keys = list(species_keys or topics.species_for(topic_keys, conn))
     index = build_index(conn, species_keys, topic_keys)
     hits = index.search(query, k=k or config.RETRIEVE_K, species_keys=species_keys)

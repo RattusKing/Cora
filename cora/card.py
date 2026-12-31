@@ -186,6 +186,30 @@ def new_card_id() -> str:
     return uuid.uuid4().hex[:12]
 
 
+def _enrichment_phrase(e: dict) -> str:
+    """One sentence for a single mechanism's comparison.
+
+    Shared so the per-topic lines and the single-topic line cannot word it differently,
+    and so the `imprecise` marker - which `render_enrichment` and both web views show,
+    and this renderer dropped - is applied in exactly one place.
+    """
+    names = ", ".join(e.get("control_names") or e.get("controls") or [])
+    if e["enrichment"] is None:
+        return f"not mentioned in {names} either, so there is no rate to compare"
+    if e["bound"] == "at least":
+        size = f"at least {e['enrichment']:g}x"
+    elif e.get("imprecise"):
+        size = f"about {e['enrichment']:g}x"
+    else:
+        size = f"{e['enrichment']:g}x"
+    how = {"over": "more common than", "under": "LESS common than"}.get(
+        e["direction"], "as common as")
+    tail = "" if e["q"] < 0.05 else " · not significant"
+    coarse = " · rests on under 5 comparator papers" if e.get("imprecise") else ""
+    return (f"{size} {how} in {names} ({e['panel_rate']}% vs {e['control_rate']}% of "
+            f"papers, q={e['q']:.3f}){tail}{coarse}")
+
+
 def render_tight(card: Card, docs_by_pmid: dict[str, dict]) -> str:
     """The ~8-line tight view. Leads with the verifiable things, not the model's confidence."""
     lines = [f"[{card.id}]  {card.draft.pattern}"]
@@ -213,19 +237,16 @@ def render_tight(card: Card, docs_by_pmid: dict[str, dict]) -> str:
                              f"predates the comparator panels)")
             continue
         e = cv.get("enrichment")
+        only = " · ONE species, so not convergence" if cv.get("n_species") == 1 else ""
+        if not e and cv.get("enrichment_by_topic"):
+            # A card spanning topics carries one comparison per topic. Pooling them would
+            # bias the ratio, and printing the "not pooled" refusal on a card pointed the
+            # reader at per-topic tables that a card does not have.
+            for tk, per in sorted(cv["enrichment_by_topic"].items()):
+                lines.append(f"  vs ctl  [{tk}] {_enrichment_phrase(per)}{only}")
+            continue
         if e:
-            names = ", ".join(e.get("control_names") or e.get("controls") or [])
-            sig = "" if e["q"] < 0.05 else " · not significant"
-            only = " · ONE species, so not convergence" if cv.get("n_species") == 1 else ""
-            if e["enrichment"] is None:
-                lines.append(f"  vs ctl  not mentioned in {names} either, so there is no rate to compare")
-                continue
-            lines.append(
-                f"  vs ctl  {'at least ' if e['bound'] else ''}{e['enrichment']:g}x "
-                f"{ {'over': 'more common than', 'under': 'LESS common than'}.get(e['direction'], 'as common as') } "
-                f"in {names} ({e['panel_rate']}% vs {e['control_rate']}% of papers, "
-                f"q={e['q']:.3f}){sig}{only}"
-            )
+            lines.append(f"  vs ctl  {_enrichment_phrase(e)}{only}")
         elif cv.get("enrichment_unavailable"):
             lines.append(f"  vs ctl  not compared: {cv['enrichment_unavailable']}")
     pc = card.pattern_check
