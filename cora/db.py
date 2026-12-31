@@ -53,6 +53,24 @@ CREATE TABLE IF NOT EXISTS doc_topic (
     PRIMARY KEY (pmid, topic_key)
 );
 CREATE INDEX IF NOT EXISTS doc_topic_topic ON doc_topic(topic_key);
+-- Which (topic, species) search brought a paper in. doc_species and doc_topic cannot answer
+-- that between them: a paper drawn for mouse/regeneration and rat/aging looks identical to
+-- one drawn for mouse/aging, and replacing one sample needs to know exactly whose it was.
+CREATE TABLE IF NOT EXISTS doc_pair (
+    pmid        TEXT NOT NULL,
+    topic_key   TEXT NOT NULL,
+    species_key TEXT NOT NULL,
+    PRIMARY KEY (pmid, topic_key, species_key)
+);
+CREATE INDEX IF NOT EXISTS doc_pair_pair ON doc_pair(topic_key, species_key);
+-- Which papers an extractor has read, for which topic's vocabulary. Findings alone cannot
+-- tell "read, and mentions nothing" from "never read", and a rate needs the difference.
+CREATE TABLE IF NOT EXISTS extraction (
+    pmid      TEXT NOT NULL,
+    topic_key TEXT NOT NULL,
+    extractor TEXT NOT NULL,
+    PRIMARY KEY (pmid, topic_key, extractor)
+);
 CREATE TABLE IF NOT EXISTS settings (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -244,6 +262,15 @@ def _migrate(conn: sqlite3.Connection) -> None:
                FROM doc_species GROUP BY species_key""",
             (today(), today()),
         )
+    # A database from before `doc_pair`: rebuild the claims from the pairs known to have been
+    # ingested. Where a paper has several species and topics this can over-claim, which is
+    # the safe direction - it keeps a link too long, never drops one still in use.
+    if not conn.execute("SELECT 1 FROM doc_pair LIMIT 1").fetchone():
+        conn.execute(
+            """INSERT OR IGNORE INTO doc_pair (pmid, topic_key, species_key)
+               SELECT ds.pmid, dt.topic_key, ds.species_key
+               FROM doc_species ds JOIN doc_topic dt ON dt.pmid = ds.pmid
+               JOIN ingest_state i ON i.topic_key = dt.topic_key AND i.species_key = ds.species_key""")
     _migrate_card_topics(conn)
 
 
@@ -293,9 +320,34 @@ def connect(path: str | Path | None = None) -> sqlite3.Connection:
 
 # --- docs -----------------------------------------------------------------
 
+def species_labels(doc: dict) -> dict:
+    """The species a card may claim this paper for, with comparators named apart.
+
+    One list for both had the assistant writing "across mouse and naked mole-rat", which
+    makes the animal without the trait an example of it.
+    """
+    out = {"species": [k for k in doc.get("species", []) if k not in config.CONTROL_SPECIES]}
+    also = [k for k in doc.get("species", []) if k in config.CONTROL_SPECIES]
+    if also:
+        out["compared_against"] = also
+    return out
+
+
 def _row_to_doc(r) -> dict:
     d = dict(r)
+    from . import config
+
+    # `species`: every species this paper is linked to, comparators included. The
+    # extractors MUST see those - attributing a mouse paper to `mouse` is the measurement
+    # the comparator side exists to make, and filtering here once stored every comparator
+    # finding under species_key '?' and silently disabled enrichment entirely.
     d["species"] = sorted((d.get("species") or "").split(",")) if d.get("species") else []
+    # `panel_species`: the subset a card may claim as support. The gate, the evidence
+    # band, `species_scope`, the dedupe key and `generate` read THIS, because a paper
+    # linked to both sides (a naked mole-rat/mouse comparison, four of them in the aging
+    # corpus) is evidence about the mole-rat alone and rendered "1 paper, 2 species".
+    d["panel_species"] = [k for k in d["species"] if k not in config.CONTROL_SPECIES]
+    d["comparator_species"] = [k for k in d["species"] if k in config.CONTROL_SPECIES]
     d["topics"] = sorted((d.get("topics") or "").split(",")) if d.get("topics") else []
     d["flags"] = json.loads(d["flags"]) if d.get("flags") else []
     d["pub_types"] = json.loads(d["pub_types"]) if d.get("pub_types") else None
@@ -311,6 +363,8 @@ _DOC_SELECT = """SELECT d.*,
 
 
 def upsert_doc(conn: sqlite3.Connection, doc: dict, species_key: str | None, topic_key: str | None = None) -> None:
+    before = conn.execute("SELECT abstract FROM docs WHERE pmid = ?", (doc["pmid"],)).fetchone()
+    reread = before is not None and before["abstract"] != (doc.get("abstract") or "")
     conn.execute(
         """INSERT INTO docs (pmid, title, abstract, journal, pub_year, entrez_date, retrieved_at, snapshot_file, flags, pub_types)
            VALUES (:pmid, :title, :abstract, :journal, :pub_year, :entrez_date, :retrieved_at, :snapshot_file, :flags, :pub_types)
@@ -333,14 +387,23 @@ def upsert_doc(conn: sqlite3.Connection, doc: dict, species_key: str | None, top
         },
     )
     if species_key:
-        conn.execute(
+        reread |= conn.execute(
             "INSERT OR IGNORE INTO doc_species (pmid, species_key) VALUES (?, ?)",
             (doc["pmid"], species_key),
-        )
+        ).rowcount > 0
+    if reread:
+        # Findings are filed per species from the text as it was. With new text or a new
+        # species, the paper would count as read and mentioning nothing.
+        conn.execute("DELETE FROM extraction WHERE pmid = ?", (doc["pmid"],))
     if topic_key:
         conn.execute(
             "INSERT OR IGNORE INTO doc_topic (pmid, topic_key) VALUES (?, ?)",
             (doc["pmid"], topic_key),
+        )
+    if species_key and topic_key:
+        conn.execute(
+            "INSERT OR IGNORE INTO doc_pair (pmid, topic_key, species_key) VALUES (?, ?, ?)",
+            (doc["pmid"], topic_key, species_key),
         )
 
 
@@ -353,10 +416,35 @@ def get_docs(
     conn: sqlite3.Connection,
     species_keys: list[str] | None = None,
     topic_keys: list[str] | None = None,
+    include_controls: bool = False,
 ) -> list[dict]:
-    """Abstracts, optionally restricted to species and/or topics (an AND of both filters)."""
+    """Abstracts, optionally restricted to species and/or topics (an AND of both filters).
+
+    Comparator papers are left out unless `include_controls`. This function feeds the
+    retrieval index, so a mouse paper reaching it is a mouse paper a card can cite as
+    evidence about a bowhead whale. Only the enrichment count wants them, and it asks
+    for them by name.
+    """
+    from . import config
+
     where: list[str] = []
     args: list = []
+    if not include_controls and config.CONTROL_SPECIES:
+        ctl = sorted(config.CONTROL_SPECIES)
+        if species_keys:
+            species_keys = [k for k in species_keys if k not in config.CONTROL_SPECIES]
+            if not species_keys:
+                return []
+        else:
+            # Drop a paper only when EVERY species it is linked to is a comparator. A
+            # paper comparing a naked mole-rat with a mouse carries both links and is one
+            # of the most useful papers in the corpus; excluding it for mentioning a
+            # mouse would quietly delete exactly the comparative work a card wants.
+            where.append(
+                "d.pmid NOT IN (SELECT pmid FROM doc_species GROUP BY pmid HAVING "
+                f"SUM(CASE WHEN species_key IN ({','.join('?' * len(ctl))}) THEN 0 ELSE 1 END) = 0)"
+            )
+            args += ctl
     if species_keys:
         where.append(f"d.pmid IN (SELECT pmid FROM doc_species WHERE species_key IN ({','.join('?' * len(species_keys))}))")
         args += list(species_keys)
@@ -367,18 +455,25 @@ def get_docs(
     return [_row_to_doc(r) for r in conn.execute(q, args).fetchall()]
 
 
-def docs_by_pmid(conn: sqlite3.Connection, pmids: list[str], fulltext: bool = True) -> dict[str, dict]:
+def docs_by_pmid(conn: sqlite3.Connection, pmids: list[str], fulltext: bool = True,
+                 include_controls: bool = False) -> dict[str, dict]:
     """The documents behind a set of PMIDs, with their stored full-text sections.
 
     Full text is attached by default because the citation gate reads this dict: leaving it
     off would silently narrow what a quote can be checked against, and a quote the gate
     cannot see is a quote the gate deletes. Pass `fulltext=False` only where the body text
     genuinely is not wanted (a listing, say) and the gate is not involved.
+
+    Comparator-only papers are excluded by default, because the gate reads this dict: the
+    gate would otherwise happily verify a quote from a mouse paper as evidence about a
+    bowhead whale, which is the worst thing comparators could cause. The PMID then reads
+    as absent from the corpus, which for the purpose of citing it is exactly what it is.
     """
     if not pmids:
         return {}
     marks = ",".join("?" * len(pmids))
-    rows = conn.execute(f"{_DOC_SELECT} WHERE d.pmid IN ({marks})", list(pmids)).fetchall()
+    ctl = "" if include_controls else _not_control_only().replace("pmid IN", "d.pmid IN", 1)
+    rows = conn.execute(f"{_DOC_SELECT} WHERE d.pmid IN ({marks}){ctl}", list(pmids)).fetchall()
     docs = {r["pmid"]: _row_to_doc(r) for r in rows}
     if fulltext and docs:
         for pmid, secs in sections_by_pmid(conn, list(docs)).items():
@@ -454,12 +549,45 @@ def fulltext_rows(conn: sqlite3.Connection, pmids: list[str] | None = None) -> d
     return {r["pmid"]: dict(r) for r in rows}
 
 
-def fulltext_stats(conn: sqlite3.Connection, topic_keys: list[str] | None = None) -> dict:
-    """How much of the corpus Cora actually holds the body of."""
-    where, args = "", []
+def not_control_only_sql(column: str = "pmid") -> str:
+    """The same filter as `_not_control_only`, for a query that names its pmid column.
+
+    Exported so every path that can hand text to a model - retrieval, the passage index,
+    the gate - uses one definition of "quotable", rather than three that can drift apart.
+    """
+    frag = _not_control_only()
+    if not frag:
+        return "1"
+    return frag.replace(" AND pmid IN", f"{column} IN", 1).strip()
+
+
+def _not_control_only() -> str:
+    """SQL fragment keeping papers that are about at least one panel species.
+
+    Comparator papers are deliberately never fetched in full text, so counting them in a
+    coverage figure halves it: the aging corpus read 20% instead of 54% the moment
+    comparators arrived. Coverage is a statement about the papers Cora quotes from.
+    """
+    from . import config
+
+    if not config.CONTROL_SPECIES:
+        return ""
+    keys = ",".join("'" + k.replace("'", "''") + "'" for k in sorted(config.CONTROL_SPECIES))
+    return (" AND pmid IN (SELECT pmid FROM doc_species GROUP BY pmid HAVING "
+            f"SUM(CASE WHEN species_key IN ({keys}) THEN 0 ELSE 1 END) > 0)")
+
+
+def fulltext_stats(conn: sqlite3.Connection, topic_keys: list[str] | None = None,
+                   include_controls: bool = False) -> dict:
+    """How much of the corpus Cora actually holds the body of.
+
+    Comparator papers are excluded by default: they are counted, never quoted, and no
+    full text is fetched for them, so including them only deflates the coverage figure.
+    """
+    where, args = "" if include_controls else _not_control_only(), []
     if topic_keys:
         marks = ",".join("?" * len(topic_keys))
-        where = f" AND pmid IN (SELECT pmid FROM doc_topic WHERE topic_key IN ({marks}))"
+        where += f" AND pmid IN (SELECT pmid FROM doc_topic WHERE topic_key IN ({marks}))"
         args = list(topic_keys)
     docs = conn.execute(f"SELECT COUNT(*) AS n FROM docs WHERE 1{where}", args).fetchone()["n"]
     by_status = {
@@ -487,14 +615,41 @@ def fulltext_stats(conn: sqlite3.Connection, topic_keys: list[str] | None = None
     }
 
 
-def count_docs(conn: sqlite3.Connection, topic_keys: list[str] | None = None) -> int:
-    """Unique abstracts. Summing count_docs_by_species double-counts papers about two species."""
+def count_docs(conn: sqlite3.Connection, topic_keys: list[str] | None = None,
+               include_controls: bool = False) -> int:
+    """Unique abstracts. Summing count_docs_by_species double-counts papers about two species.
+
+    Comparator papers are excluded by default. "Cora holds 1,841 papers" would be a
+    misleading thing to print when 1,172 of them exist only to be counted against the
+    other 669 and can never be quoted; `count_control_docs` reports those separately.
+    """
+    ctl = "" if include_controls else _not_control_only()
     if topic_keys:
         marks = ",".join("?" * len(topic_keys))
         return conn.execute(
-            f"SELECT COUNT(DISTINCT pmid) AS n FROM doc_topic WHERE topic_key IN ({marks})", list(topic_keys)
+            f"SELECT COUNT(DISTINCT pmid) AS n FROM doc_topic WHERE topic_key IN ({marks})"
+            + ctl,
+            list(topic_keys),
         ).fetchone()["n"]
-    return conn.execute("SELECT COUNT(*) AS n FROM docs").fetchone()["n"]
+    return conn.execute(f"SELECT COUNT(*) AS n FROM docs WHERE 1{ctl}").fetchone()["n"]
+
+
+def count_control_docs(conn: sqlite3.Connection, topic_keys: list[str] | None = None) -> int:
+    """Comparator papers: counted for the enrichment test, never quotable as evidence."""
+    from . import config
+
+    if not config.CONTROL_SPECIES:
+        return 0
+    keys = sorted(config.CONTROL_SPECIES)
+    marks = ",".join("?" * len(keys))
+    q = (f"SELECT COUNT(DISTINCT pmid) AS n FROM doc_species WHERE species_key IN ({marks})"
+         + _not_control_only().replace(" AND pmid IN (SELECT", " AND pmid NOT IN (SELECT", 1))
+    args: list = list(keys)
+    if topic_keys:
+        tm = ",".join("?" * len(topic_keys))
+        q += f" AND pmid IN (SELECT pmid FROM doc_topic WHERE topic_key IN ({tm}))"
+        args += list(topic_keys)
+    return conn.execute(q, args).fetchone()["n"]
 
 
 def count_docs_by_species(conn: sqlite3.Connection, topic_keys: list[str] | None = None) -> dict[str, int]:
@@ -521,8 +676,16 @@ def count_docs_by_species(conn: sqlite3.Connection, topic_keys: list[str] | None
     return {r["species_key"]: r["n"] for r in rows}
 
 
-def count_docs_by_topic(conn: sqlite3.Connection) -> dict[str, int]:
-    rows = conn.execute("SELECT topic_key, COUNT(*) AS n FROM doc_topic GROUP BY topic_key").fetchall()
+def count_docs_by_topic(conn: sqlite3.Connection, include_controls: bool = False) -> dict[str, int]:
+    """Papers per topic, panel only by default - so it reconciles with `count_docs`.
+
+    Printed side by side, "aging: 1841" next to a corpus total of 669 reads as a bug in
+    one of them.
+    """
+    rows = conn.execute(
+        f"SELECT topic_key, COUNT(*) AS n FROM doc_topic WHERE 1"
+        f"{'' if include_controls else _not_control_only()} GROUP BY topic_key"
+    ).fetchall()
     return {r["topic_key"]: r["n"] for r in rows}
 
 
@@ -570,6 +733,9 @@ def save_custom_topic(conn: sqlite3.Connection, key: str, spec_json: str) -> Non
            ON CONFLICT(key) DO UPDATE SET spec_json = excluded.spec_json""",
         (key, spec_json, now_iso()),
     )
+    # The vocabulary may have changed, and a paper read for the old one says nothing about a
+    # mechanism added since: it would count as "read, and does not mention it".
+    conn.execute("DELETE FROM extraction WHERE topic_key = ?", (key,))
     conn.commit()
 
 
@@ -613,20 +779,55 @@ def forget_topic(conn: sqlite3.Connection, topic_key: str) -> int:
     leaves the text alone.
     """
     n = conn.execute("DELETE FROM doc_topic WHERE topic_key = ?", (topic_key,)).rowcount
-    conn.execute("DELETE FROM ingest_state WHERE topic_key = ?", (topic_key,))
+    for table in ("ingest_state", "doc_pair", "extraction"):
+        conn.execute(f"DELETE FROM {table} WHERE topic_key = ?", (topic_key,))
     conn.commit()
     return n
 
 
-def forget_ingest_state(conn: sqlite3.Connection, topic_key: str) -> int:
-    """Forget that a topic's pairs were fetched, so the next `cora setup` fetches them again.
+def release_pair(conn: sqlite3.Connection, topic_key: str, species_key: str, pmids: list[str],
+                 keep_text: bool = False) -> None:
+    """Withdraw one (topic, species) sample's claim on some papers.
 
-    Used when a topic's query changes: the stored abstracts were collected under the old
-    terms, and nothing else would ever notice.
+    Only that claim is deleted outright. Every other link follows from the claims left: the
+    species link while any topic drew the paper for that species, the topic link while any
+    species of that topic did, and the paper itself while any species is linked to it.
+
+    `keep_text` is for panel papers: they leave the topic, but a card may cite them and the
+    gate checks its quote against the stored abstract, so the paper and its species stay.
     """
-    n = conn.execute("DELETE FROM ingest_state WHERE topic_key = ?", (topic_key,)).rowcount
+    for i in range(0, len(pmids), 400):
+        chunk = pmids[i:i + 400]
+        marks = ",".join("?" * len(chunk))
+        conn.execute(f"DELETE FROM doc_pair WHERE topic_key = ? AND species_key = ? AND pmid IN ({marks})",
+                     [topic_key, species_key, *chunk])
+        for table in ("doc_topic", "extraction"):
+            conn.execute(
+                f"""DELETE FROM {table} WHERE topic_key = ? AND pmid IN ({marks})
+                    AND pmid NOT IN (SELECT pmid FROM doc_pair WHERE topic_key = ?)""",
+                [topic_key, *chunk, topic_key])
+        if keep_text:
+            continue
+        conn.execute(
+            f"""DELETE FROM doc_species WHERE species_key = ? AND pmid IN ({marks})
+                AND pmid NOT IN (SELECT pmid FROM doc_pair WHERE species_key = ?)""",
+            [species_key, *chunk, species_key])
+        # Findings are per species, so a paper that stays for another species must still
+        # lose the ones filed under this one.
+        conn.execute(
+            f"""DELETE FROM findings WHERE species_key = ? AND pmid IN ({marks})
+                AND pmid NOT IN (SELECT pmid FROM doc_species WHERE species_key = ?)""",
+            [species_key, *chunk, species_key])
+        for table in ("findings", "extraction", "fulltext_section", "fulltext", "docs"):
+            conn.execute(f"DELETE FROM {table} WHERE pmid IN ({marks}) "
+                         "AND pmid NOT IN (SELECT pmid FROM doc_species)", chunk)
     conn.commit()
-    return n
+
+
+def record_extraction(conn: sqlite3.Connection, pmid: str, topic_keys: list[str], extractor: str) -> None:
+    conn.executemany(
+        "INSERT OR IGNORE INTO extraction (pmid, topic_key, extractor) VALUES (?, ?, ?)",
+        [(pmid, t, extractor) for t in topic_keys])
 
 
 def ingested_pairs(conn: sqlite3.Connection) -> set[tuple[str, str]]:

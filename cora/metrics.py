@@ -99,6 +99,9 @@ def compute(conn, topic_keys: list[str] | None = None) -> dict:
             "docs_by_topic": db.count_docs_by_topic(conn),
             "total_docs": db.count_docs(conn, tks),
             "total_docs_all_topics": db.count_docs(conn),
+            # Counted against the panel, never quotable. Kept as its own number so the
+            # corpus total cannot quietly absorb them.
+            "comparator_docs": db.count_control_docs(conn, tks),
             "full_text": db.fulltext_stats(conn, tks),
         },
         # Where the quotes on stored cards actually came from. A card quoting a methods

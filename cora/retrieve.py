@@ -173,6 +173,11 @@ def build_passage_index(conn, topic_keys: list[str] | None = None,
     if species_keys:
         where.append(f"s.pmid IN (SELECT pmid FROM doc_species WHERE species_key IN ({','.join('?' * len(species_keys))}))")
         args += list(species_keys)
+    # A comparator paper is counted against the panel, never quoted from it. This index
+    # feeds `search_passages`, which hands text straight to a model to quote, so the filter
+    # has to be here as well as in `get_docs` - `build_index` goes through `get_docs` and is
+    # already covered, but this query reaches `fulltext_section` directly.
+    where.append(db.not_control_only_sql("s.pmid"))
     sql = ("SELECT s.pmid, s.ord, s.kind, s.path, s.text, d.title, d.pub_year, d.journal "
            "FROM fulltext_section s JOIN docs d ON d.pmid = s.pmid")
     if where:

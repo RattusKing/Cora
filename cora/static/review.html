@@ -217,7 +217,7 @@ function paperBlock(e) {
     <h3>${esc(e.title || '(no title)')}${badges}</h3>
     <div class="cite">PMID <a href="${esc(e.url)}" target="_blank" rel="noopener">${esc(e.pmid)}</a>
       · ${esc(e.year || '?')}${e.journal ? ' · ' + esc(e.journal) : ''}
-      · ${esc((e.species||[]).join(', '))}</div>
+      · ${esc((e.species||[]).join(', '))}${e.compared_against ? ' · compared against ' + esc(e.compared_against.join(', ')) : ''}</div>
     ${warnings}
     ${ctx.note ? `<div class="note medium">${esc(ctx.note)}</div>` : ''}
     ${where}
@@ -267,7 +267,13 @@ function render() {
         A new verdict replaces it on the card; both are kept.</div>` : '';
   const conv = (c.convergence||[]).slice(0,3).map(cv =>
     `<div class="meta">${esc(cv.label)}: ${cv.n_species} species · ${cv.n_lineages} lineages
-     ${cv.p_perm != null ? '· p ' + Number(cv.p_perm).toFixed(2) : ''}
+     ${(!('enrichment' in cv)) ? (cv.p_perm != null ? ` · p_perm ${Number(cv.p_perm).toFixed(2)} (breadth only; this card predates the comparator panels)` : '')
+      : (!cv.enrichment && cv.enrichment_by_topic && Object.keys(cv.enrichment_by_topic).length)
+        ? Object.entries(cv.enrichment_by_topic).map(([tk, pe]) => ` · [${esc(tk)}] ${pe.enrichment == null ? (pe.direction === 'too_few' ? 'too few papers to compare' : 'no rate to compare') : `${pe.bound ? pe.bound + ' ' : (pe.imprecise ? 'about ' : '')}${pe.enrichment}x as common as in ${esc((pe.control_names||[]).join(', '))} (q=${Number(pe.q).toFixed(3)})${pe.q < 0.05 ? '' : ', not significant'}${pe.support_note ? ', ' + esc(pe.support_note) : ''}${pe.gap_note ? ', incomplete: ' + esc(pe.gap_note) : ''}`}`).join('')
+      : cv.enrichment ? (cv.enrichment.enrichment == null
+        ? (cv.enrichment.direction === 'too_few' ? ' · too few papers to compare' : ` · not mentioned in ${esc((cv.enrichment.control_names||[]).join(', '))} either`)
+        : ` · ${cv.enrichment.bound === 'at least' ? 'at least ' : (cv.enrichment.bound === 'at most' ? 'at most ' : (cv.enrichment.imprecise ? 'about ' : ''))}${cv.enrichment.enrichment}x as common as in ${esc((cv.enrichment.control_names||[]).join(', '))} (${cv.enrichment.panel_rate}% vs ${cv.enrichment.control_rate}%, q=${Number(cv.enrichment.q).toFixed(3)})${cv.enrichment.q >= 0.05 ? ', not significant' : ''}${cv.enrichment.support_note ? ', ' + esc(cv.enrichment.support_note) : ''}${cv.enrichment.gap_note ? ', incomplete: ' + esc(cv.enrichment.gap_note) : ''}`)
+      : (cv.enrichment_unavailable ? ' · not compared: ' + esc(cv.enrichment_unavailable) : '')}
      ${cv.n_negative ? '· ' + cv.n_negative + ' negative' : ''}</div>`).join('');
 
   $('#main').innerHTML = `

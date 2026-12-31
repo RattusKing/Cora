@@ -138,7 +138,7 @@ def evidence_band(passed: list[EvidenceItem], docs_by_pmid: dict[str, dict]) -> 
     pmids = {e.pmid for e in passed}
     species: set[str] = set()
     for p in pmids:
-        species.update(docs_by_pmid.get(p, {}).get("species", []))
+        species.update(docs_by_pmid.get(p, {}).get("panel_species", []))
     n_q, n_p, n_s = len(passed), len(pmids), len(species)
     if n_q == 0:
         label = "ungrounded - nothing survived the gate"
@@ -186,6 +186,35 @@ def new_card_id() -> str:
     return uuid.uuid4().hex[:12]
 
 
+def _enrichment_phrase(e: dict) -> str:
+    """One sentence for a single mechanism's comparison.
+
+    Shared so the per-topic lines and the single-topic line cannot word it differently,
+    and so the `imprecise` marker - which `render_enrichment` and both web views show,
+    and this renderer dropped - is applied in exactly one place.
+    """
+    names = ", ".join(e.get("control_names") or e.get("controls") or [])
+    if e["enrichment"] is None:
+        if e.get("direction") == "too_few":
+            return f"mentioned in too few papers to compare with {names}"
+        return f"not mentioned in {names} either, so there is no rate to compare"
+    if e["bound"] in ("at least", "at most"):
+        size = f"{e['bound']} {e['enrichment']:g}x"
+    elif e.get("imprecise"):
+        size = f"about {e['enrichment']:g}x"
+    else:
+        size = f"{e['enrichment']:g}x"
+    tail = "" if e["q"] < 0.05 else " · not significant"
+    coarse = " · rests on under 5 papers on one side" if e.get("imprecise") else ""
+    # The comparison's own species count, not the card's: across topics or extractors the
+    # card can list several species while this rate rests on one.
+    only = f" · {e['support_note']}, so not convergence" if e.get("support_note") else ""
+    if e.get("gap_note"):
+        only += f" · incomplete: {e['gap_note']}"
+    return (f"{size} as common as in {names} ({e['panel_rate']}% vs {e['control_rate']}% of "
+            f"papers, q={e['q']:.3f}){tail}{coarse}{only}")
+
+
 def render_tight(card: Card, docs_by_pmid: dict[str, dict]) -> str:
     """The ~8-line tight view. Leads with the verifiable things, not the model's confidence."""
     lines = [f"[{card.id}]  {card.draft.pattern}"]
@@ -201,9 +230,29 @@ def render_tight(card: Card, docs_by_pmid: dict[str, dict]) -> str:
         lines.append(f"  vs      PMID {card.draft.nearest_prior_pmid}: {card.draft.nearest_prior_note}")
     lines.append(f"  band    {card.evidence_band.label}")
     for cv in (card.convergence or [])[:2]:
-        p = f" · p_perm {cv['p_perm']:.2f}" if cv.get("p_perm") is not None else ""
         neg = f" · {cv['n_negative']} negative" if cv.get("n_negative") else ""
-        lines.append(f"  conv    {cv['label']}: {cv['n_species']} species · {cv['n_lineages']} lineages ({', '.join(cv['lineages'])}){p}{neg}")
+        lines.append(f"  conv    {cv['label']}: {cv['n_species']} species · {cv['n_lineages']} lineages ({', '.join(cv['lineages'])}){neg}")
+        # The enrichment, not the permutation p: on a saturated panel p_perm sits near 0.5
+        # for every mechanism, and printing it beside a claim reads as a tested null.
+        if "enrichment" not in cv:
+            # A card stored before comparators existed. Its p_perm is the only statistic it
+            # has, and dropping that line unconditionally left it with none at all.
+            if cv.get("p_perm") is not None:
+                lines.append(f"  conv p   p_perm {cv['p_perm']:.2f} (breadth only; this card "
+                             f"predates the comparator panels)")
+            continue
+        e = cv.get("enrichment")
+        if not e and cv.get("enrichment_by_topic"):
+            # A card spanning topics carries one comparison per topic. Pooling them would
+            # bias the ratio, and printing the "not pooled" refusal on a card pointed the
+            # reader at per-topic tables that a card does not have.
+            for tk, per in sorted(cv["enrichment_by_topic"].items()):
+                lines.append(f"  vs ctl  [{tk}] {_enrichment_phrase(per)}")
+            continue
+        if e:
+            lines.append(f"  vs ctl  {_enrichment_phrase(e)}")
+        elif cv.get("enrichment_unavailable"):
+            lines.append(f"  vs ctl  not compared: {cv['enrichment_unavailable']}")
     pc = card.pattern_check
     if pc is not None:
         if pc.passed:

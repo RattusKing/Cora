@@ -50,6 +50,8 @@ class Report(BaseModel):
     n_cards_live: int
     n_cards_touched: int
     topics: list[str] = []
+    stale_terms: dict[str, list[str]] = {}  # topic -> species fetched with older search terms
+    flags_error: str = ""
 
 
 def match_new_docs(cards: list[Card], new_docs: list[dict], k: int = 5, corpus_docs: list[dict] | None = None) -> list[Touch]:
@@ -81,7 +83,7 @@ def match_new_docs(cards: list[Card], new_docs: list[dict], k: int = 5, corpus_d
             if len(shared) >= MIN_SHARED_TERMS:
                 reasons.append("shares pattern terms: " + ", ".join(sorted(shared)[:5]))
             if reasons:
-                touches.append(Touch(card_id=card.id, pmid=d["pmid"], title=d.get("title", ""), pub_year=d.get("pub_year"), species=d.get("species", []), reasons=reasons))
+                touches.append(Touch(card_id=card.id, pmid=d["pmid"], title=d.get("title", ""), pub_year=d.get("pub_year"), species=db.species_labels(d)["species"], reasons=reasons))
     return touches
 
 
@@ -112,12 +114,26 @@ def run(
 ) -> Report:
     topic_keys = topics.resolve(topic_keys, conn)
     registry = topics.all_topics(conn)
-    pairs = topics.pairs(topic_keys, species_keys, conn)
+    # Comparators are deliberately left out. A comparator corpus is a seeded random
+    # SAMPLE of a literature far larger than the panel; topping it up with whatever is new
+    # each week would grow it without bound and tilt it toward recent work - which is the
+    # recency bias the sampling exists to remove. Re-sample it explicitly instead, with
+    # `cora ingest --topic <t> --species <comparator>`.
+    pairs = topics.pairs(topic_keys, species_keys, conn, controls=False)
     if not pairs:
         # e.g. `cora recheck --species elephant` while only aging is enabled. Silence here
         # reads as "nothing new", which is the opposite of "I looked at nothing".
         log(f"[recheck] no topic/species pairs: {', '.join(species_keys or ['(all)'])}"
             f" is not in the panel of {', '.join(topic_keys)} - nothing was checked")
+    # Every species of the topic, comparators included: re-fetching only the panel would leave
+    # the two sides of the comparison collected by different searches.
+    stale: dict[str, list[str]] = {}
+    for tk, sk in ingest.changed_terms(conn, topics.pairs(topic_keys, None, conn)):
+        stale.setdefault(tk, []).append(sk)
+
+    # Left out entirely, not recorded as "0 new": PubMed is not asked about them, so they must
+    # not be counted as checked or get today's date in the manifest.
+    pairs = [(tk, sk) for tk, sk in pairs if sk not in stale.get(tk, [])]
     manifest = ingest.load_manifest() or ingest._empty_manifest()
     manifest.setdefault("pairs", {})
     per_pair: dict[str, dict] = {}
@@ -151,8 +167,14 @@ def run(
     # is not news this week.
     corpus = db.get_docs(conn, [s for _, s in pairs], topic_keys) if new_docs else []
     touches = [t for t in match_new_docs(live, new_docs, k=k, corpus_docs=corpus) if db.add_card_update(conn, t.card_id, t.pmid, "; ".join(t.reasons))]
+    # The new papers above are already recorded as seen, so a failure here must not lose the report.
+    flags_error = ""
+    try:
+        found = source_flags(conn, live, fetch_fn=fetch_fn, log=log)
+    except Exception as e:  # network, NCBI outage
+        found, flags_error = [], str(e)
     flags = [
-        f for f in source_flags(conn, live, fetch_fn=fetch_fn, log=log)
+        f for f in found
         if db.add_card_update(conn, f.card_id, f.pmid, "source flag: " + ", ".join(f.flags))
     ]
 
@@ -166,6 +188,8 @@ def run(
         n_cards_live=len(live),
         n_cards_touched=len({t.card_id for t in touches} | {f.card_id for f in flags}),
         topics=topic_keys,
+        stale_terms=stale,
+        flags_error=flags_error,
     )
     manifest.setdefault("runs", []).append({"date": report.date, "kind": "recheck", "topics": topic_keys, "new": report.n_new, "gone": report.n_gone, "cards_touched": report.n_cards_touched})
     manifest["runs"] = manifest["runs"][-50:]
@@ -189,6 +213,12 @@ def render_report(report: Report, cards_by_id: dict[str, Card]) -> str:
         f"recheck {report.date} · {topic_bit}{len(report.species)} topic/species pair{'s' if len(report.species) != 1 else ''}"
         f" · {report.n_new} new abstract{'s' if report.n_new != 1 else ''} ({per}) · {report.n_gone} no longer returned"
     )
+    for tk, sks in report.stale_terms.items():
+        head += (f"\n! {tk}: search terms changed since {', '.join(sks)} "
+                 f"{'was' if len(sks) == 1 else 'were'} last fetched, so NOT re-checked - run `cora ingest "
+                 f"--topic {tk} --species {' '.join(sks)}`, then `cora graph build`")
+    if report.flags_error:
+        head += f"\n! retractions and corrections were NOT checked this time: {report.flags_error}"
     if not report.touches and not report.flags:
         return head + f"\nnothing changed for the {report.n_cards_live} live cards"
     lines = [head]

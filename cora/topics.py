@@ -39,7 +39,13 @@ class Topic:
     question: str  # one line: the medical question this topic is pointed at
     terms: str  # PubMed fragment, ANDed with the species query
     species: tuple[str, ...]
-    mechanisms: tuple[str, ...]
+    # Comparators WITHOUT the trait, fetched with the same terms. Breadth across the panel
+    # is uninformative on its own - measured on the aging corpus, fourteen of eighteen
+    # mechanisms appear in every ordinary-lifespan species too - so what the panel is
+    # compared against is not an optional extra, it is what makes the number mean anything.
+    controls: tuple[str, ...] = ()
+    control_note: str = ""   # what this particular comparison can and cannot settle
+    mechanisms: tuple[str, ...] = ()
     lineage_rank: str = "class"
     trait_source: str | None = None  # e.g. "anage" - a species trait table that backs it
     status: str = "beta"  # ready | beta
@@ -51,6 +57,11 @@ class Topic:
 
     def narrow_for(self, species_key: str) -> str | None:
         return dict(self.narrow).get(species_key)
+
+    @property
+    def all_species(self) -> tuple[str, ...]:
+        """Panel and comparators together - what this topic needs fetched."""
+        return tuple(self.species) + tuple(self.controls)
 
     def query(self, species_query: str, species_key: str | None = None) -> str:
         q = f"{species_query} AND {self.terms}"
@@ -82,6 +93,10 @@ HYPOXIA_TERMS = (
 HIBERNATION_TERMS = (
     f"(hibernat*{TA} OR torpor{TA} OR \"freeze tolerance\"{TA} OR \"freeze-tolerant\"{TA}"
     f" OR estivation{TA} OR aestivation{TA} OR \"metabolic depression\"{TA})"
+    # Cardiology calls oxygen-starved heart muscle "hibernating". That sense was 134 of the
+    # 194 pig papers. Excluded for every species, so both sides are still asked one question.
+    f" NOT (\"hibernating myocardium\"{TA} OR \"hibernating myocardial\"{TA}"
+    f" OR \"myocardial hibernation\"{TA} OR stunning{TA} OR \"short-term hibernation\"{TA})"
 )
 
 
@@ -97,6 +112,13 @@ BUILTIN: dict[str, Topic] = {
             "naked_mole_rat", "ocean_quahog", "rockfish", "bowhead_whale",
             "greenland_shark", "hydra", "turritopsis", "killifish",
         ),
+        controls=("mouse", "rat", "fruit_fly"),
+        control_note="Ordinary-lifespan workhorses, asked the same aging question. Two caveats "
+                     "a reader should hold: the killifish in the panel is itself SHORT-lived (it "
+                     "is here as a rapid-aging model, not a long-lived one), which dilutes any "
+                     "enrichment; and mouse and rat aging literature is dominated by "
+                     "inflammation and senescence research, so a mechanism looking depleted in "
+                     "long-lived animals may partly reflect what is fashionable in mice.",
         mechanisms=(
             "dna_repair", "telomere", "proteostasis", "oxidative_stress", "mitochondria",
             "senescence", "nutrient_sensing", "stem_cells", "immune_inflammation",
@@ -114,6 +136,10 @@ BUILTIN: dict[str, Topic] = {
         question="How do animals regrow lost tissue without scarring, and which of those pathways exist in humans?",
         terms=REGENERATION_TERMS,
         species=("axolotl", "newt", "zebrafish", "planarian", "spiny_mouse", "hydra", "acoel", "deer"),
+        controls=("mouse", "rat", "chicken"),
+        control_note="Scar-forming animals asked the same regeneration question. Note that mouse "
+                     "digit tips and neonatal hearts DO regenerate, so the contrast is a matter "
+                     "of degree rather than a clean presence/absence.",
         mechanisms=(
             "stem_cells", "blastema", "dedifferentiation", "positional_memory", "scarring",
             "extracellular_matrix", "immune_inflammation", "wnt_signaling", "epigenetics",
@@ -130,6 +156,10 @@ BUILTIN: dict[str, Topic] = {
         question="Why do some large or long-lived animals almost never get cancer (Peto's paradox), and which defences are human-actionable?",
         terms=CANCER_TERMS,
         species=("naked_mole_rat", "blind_mole_rat", "elephant", "bowhead_whale", "bats"),
+        controls=("mouse", "rat", "dog"),
+        control_note="Cancer-prone mammals asked the same question. All three controls and all "
+                     "five panel species are mammals, so this topic's comparison is strictly "
+                     "about rate, never about independent lineages.",
         mechanisms=(
             "tumor_suppressor", "cancer_resistance", "contact_inhibition", "hyaluronan",
             "dna_repair", "senescence", "apoptosis", "telomere", "immune_inflammation",
@@ -148,6 +178,10 @@ BUILTIN: dict[str, Topic] = {
             "naked_mole_rat", "painted_turtle", "red_eared_slider", "crucian_carp",
             "weddell_seal", "bar_headed_goose", "epaulette_shark",
         ),
+        controls=("rainbow_trout", "mouse", "rat"),
+        control_note="Oxygen-dependent animals asked the same question. Mouse and rat are the "
+                     "models human ischaemia work is done in, which is the point of the "
+                     "comparison and also why their literature is large.",
         mechanisms=(
             "hypoxia", "metabolic_rate", "oxidative_stress", "mitochondria", "glycolysis",
             "ion_channel_arrest", "oxygen_transport", "neuroprotection", "hif_signaling",
@@ -163,6 +197,15 @@ BUILTIN: dict[str, Topic] = {
         species=(
             "ground_squirrel", "arctic_ground_squirrel", "bear", "dwarf_lemur", "bats", "wood_frog",
         ),
+        controls=("rat", "pig", "dog"),
+        control_note="The weakest of the built-in comparisons. Few people write about "
+                     "hibernation in animals that do not hibernate, so the comparator papers "
+                     "are few and many discuss hibernators or drug-induced states: read these "
+                     "ratios as a lead, not a result. Its depletions are not biology: the rat, "
+                     "pig and dog papers are often about brain or heart injury, which is why "
+                     "neuroprotection looks rarer in real hibernators. The house mouse is "
+                     "deliberately NOT a control here: it enters daily torpor, so it is not a "
+                     "clean negative for this trait.",
         mechanisms=(
             "torpor", "metabolic_rate", "muscle_atrophy_resistance", "bone_maintenance",
             "insulin_resistance", "cold_adaptation", "freeze_tolerance", "mitochondria",
@@ -201,6 +244,8 @@ def custom_topic(
     terms: str,
     species: list[str],
     mechanisms: list[str],
+    controls: list[str] | None = None,
+    control_note: str = "",
     lineage_rank: str = "class",
     note: str = "",
 ) -> Topic:
@@ -229,6 +274,26 @@ def custom_topic(
         raise TopicError(
             f"unknown species: {', '.join(unknown_species)}. Known keys: {', '.join(config.SPECIES)}"
         )
+    controls = list(controls or [])
+    not_controls = [c for c in controls if c not in config.CONTROL_SPECIES]
+    if not_controls:
+        raise TopicError(
+            f"not comparator species: {', '.join(not_controls)}. A control must be an animal "
+            f"WITHOUT the trait, declared in config.CONTROLS. Known comparators: "
+            f"{', '.join(sorted(config.CONTROL_SPECIES))}"
+        )
+    both = sorted(set(controls) & set(species))
+    if both:
+        raise TopicError(
+            f"{', '.join(both)} cannot be both panel and comparator in one topic: the enrichment "
+            f"test would compare the species against itself"
+        )
+    in_panel = [sp for sp in species if sp in config.CONTROL_SPECIES]
+    if in_panel:
+        raise TopicError(
+            f"{', '.join(in_panel)} are comparator species and cannot be in a panel; a panel "
+            f"species is one that HAS the trait"
+        )
     unknown_mechs = [m for m in mechanisms if m not in MECHANISMS]
     if unknown_mechs:
         raise TopicError(
@@ -236,7 +301,8 @@ def custom_topic(
         )
     return Topic(
         key=key, name=name.strip(), question=question.strip(), terms=terms.strip(),
-        species=tuple(species), mechanisms=tuple(mechanisms), lineage_rank=lineage_rank,
+        species=tuple(species), mechanisms=tuple(mechanisms), controls=tuple(controls),
+        control_note=control_note.strip(), lineage_rank=lineage_rank,
         trait_source=None, status="beta", builtin=False, note=note.strip(),
     )
 
@@ -246,6 +312,7 @@ def to_json(topic: Topic) -> str:
         {
             "key": topic.key, "name": topic.name, "question": topic.question, "terms": topic.terms,
             "species": list(topic.species), "mechanisms": list(topic.mechanisms),
+            "controls": list(topic.controls), "control_note": topic.control_note,
             "lineage_rank": topic.lineage_rank, "note": topic.note,
         },
         indent=1,
@@ -258,6 +325,7 @@ def from_json(blob: str | dict) -> Topic:
         return custom_topic(
             key=d["key"], name=d["name"], question=d["question"], terms=d["terms"],
             species=list(d["species"]), mechanisms=list(d.get("mechanisms") or []),
+            controls=list(d.get("controls") or []), control_note=d.get("control_note", ""),
             lineage_rank=d.get("lineage_rank", "class"), note=d.get("note", ""),
         )
     except KeyError as e:
@@ -320,18 +388,40 @@ def species_for(topic_keys: list[str], conn=None) -> list[str]:
     return out
 
 
+def controls_for(topic_keys: list[str], conn=None) -> list[str]:
+    """Every comparator species of these topics, in topic order, de-duplicated.
+
+    Deliberately separate from `species_for`: a comparator must never reach the panel,
+    where it would be counted as a species supporting a mechanism and as a lineage.
+    """
+    topics = all_topics(conn)
+    out: list[str] = []
+    for k in topic_keys:
+        for s in topics[k].controls:
+            if s not in out:
+                out.append(s)
+    return out
+
+
 def topics_for_species(species_key: str, topic_keys: list[str] | None = None, conn=None) -> list[str]:
     topics = all_topics(conn)
     keys = topic_keys if topic_keys is not None else list(topics)
     return [k for k in keys if species_key in topics[k].species]
 
 
-def pairs(topic_keys: list[str], species_keys: list[str] | None = None, conn=None) -> list[tuple[str, str]]:
-    """The (topic, species) pairs to ingest: one PubMed query each."""
+def pairs(topic_keys: list[str], species_keys: list[str] | None = None, conn=None,
+          controls: bool = True) -> list[tuple[str, str]]:
+    """The (topic, species) pairs to ingest: one PubMed query each.
+
+    Comparators are included by default: a panel fetched without them cannot be measured
+    against anything, and an enrichment number is the only one of Cora's numbers that
+    survived its own control experiment. Pass `controls=False` for the panel alone.
+    """
     topics = all_topics(conn)
     out: list[tuple[str, str]] = []
     for tk in topic_keys:
-        for sk in topics[tk].species:
+        wanted = topics[tk].all_species if controls else topics[tk].species
+        for sk in wanted:
             if species_keys is None or sk in species_keys:
                 out.append((tk, sk))
     return out

@@ -376,7 +376,7 @@ def card_for_review(conn, card_id: str) -> dict:
             "title": doc.get("title", ""),
             "year": doc.get("pub_year"),
             "journal": doc.get("journal"),
-            "species": doc.get("species", []),
+            **db.species_labels(doc),
             "publication_types": doc.get("pub_types") or [],
             "is_review": graph.classify_pub_types(doc.get("pub_types")) == "review",
             "warnings": _paper_warnings(doc),
@@ -519,6 +519,8 @@ def render_card(card: dict, width: int = 96, colour: bool = False) -> str:
     for i, e in enumerate(card["evidence"], 1):
         head = f"[{i}] PMID {e['pmid']}"
         bits = [str(e["year"] or "?"), ", ".join(e["species"]) or "?"]
+        if e.get("compared_against"):
+            bits.append("compared against " + ", ".join(e["compared_against"]))
         if e["is_review"]:
             bits.append("REVIEW")
         meta = f"  ({' · '.join(bits)})  "

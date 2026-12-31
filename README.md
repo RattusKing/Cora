@@ -69,7 +69,8 @@ health; Cora is not a tool for making anything more dangerous.
 | Weekly re-check | Done: `cora recheck` fetches only new abstracts, flags retracted or corrected sources that live cards cite, and reports what changed per card. No model calls |
 | Full panel + AnAge | Done: all eight aging species are that topic's panel; `cora anage` loads the AnAge table (4,645 species) and `cora species` shows each panel species' maximum longevity with its data quality, sample size and specimen origin, body mass, and a naive longevity quotient. AnAge covers lifespan only, so it backs the `aging` topic; the other topics have no trait table yet and say so |
 | Topic packs | Done: five built-in topics (aging, regeneration, cancer resistance, low-oxygen tolerance, hibernation) plus custom topics. One PubMed query per (topic, species) pair; abstracts, cards, findings and convergence are all scoped to the topics you enable; `cora topics` picks them; a pre-topics database is migrated to `aging` without re-downloading anything |
-| Graph-lite convergence | Done: `cora graph build` turns every abstract into gate-verified **findings** (species × mechanism × tier × direction, verbatim quote, primary vs review); `cora graph converge` ranks mechanisms by independent lineages with a **permutation p-value**; cards carry computed convergence for the mechanisms their pattern names. First real run: broad mechanisms reach all five lineages but **none beats the null**, which is the honest answer for lexicon matches over abstracts |
+| Graph-lite convergence | Done: `cora graph build` turns every abstract into gate-verified **findings** (species × mechanism × tier × direction, verbatim quote, primary vs review); `cora graph converge` reports them. Breadth across lineages is kept but is **no longer the headline** — see the row below |
+| Comparator panels | Done: every topic carries **comparator species** — animals *without* the trait, asked the same question (aging → mouse, rat, fruit fly). The reason this exists: running Cora's own pipeline over ordinary-lifespan species showed that **14 of 18 mechanisms appear in every one of them**, so breadth across a panel says more about what biologists study than about what makes an animal unusual — which is why the lineage permutation test returned p ≈ 0.5 for everything. `cora graph converge` now leads with **enrichment**: the rate in the panel against the rate in the comparators, Fisher's exact test, Benjamini-Hochberg adjusted across the topic's whole vocabulary. Comparator papers are **counted, never quotable** — they cannot reach retrieval, cannot support a mechanism, and cannot be cited by a card |
 | Connector (MCP) | Done: `cora connect` exposes Cora as an MCP server, so the assistant you already pay for drafts the cards and Cora still decides what survives. 15 tools, including `read_paper` and `search_passages` so the caller can read the methods and results rather than only the abstract; runs on your machine against your own database. Every connector card is flagged until *you* record an independent verdict (`cora check`), because the drafting model cannot grade its own work. Retried submissions are counted separately so a rejected citation cannot flatter the fabrication rate. Design note: `docs/Cora-Connector.md` |
 | Review page | Done: `/review` in the web UI and `cora review` in the terminal. Each quote is highlighted **inside its own abstract**, with the paper's type, retraction flags, age and what the gate deleted. The highlight is tied to the citation gate itself, so it marks exactly what Cora verified or nothing at all — never a guessed span. Verdicts recorded here are the user's own |
 | Full text (PMC) | Done: `cora fulltext` fetches the body of every paper PubMed Central serves and stores it by section. On the aging corpus that is **360 of 669 papers (54%), 14.8M characters across 6,102 sections** — about 25× the text of an abstract per paper. The gate reads it, so a card can quote a sample size or a control instead of a conclusion, and `quote_not_in_paper` is only ever said of a paper whose body Cora actually holds. `read_paper` and `search_passages` let a connector caller read the methods and search inside the papers. Full text is stored **locally only**: most of these papers carry no open licence |
@@ -358,6 +359,99 @@ never calls a model, and does four things:
 # crontab: every Monday at 09:00, from the project directory
 0 9 * * 1  cd /path/to/Cora && cora recheck >> data/recheck.log 2>&1
 ```
+
+## What the comparison found
+
+On the aging corpus — 669 panel papers against 1,153 comparator papers (mouse, rat, fruit
+fly), each mechanism counted once per paper, q Benjamini-Hochberg adjusted across all 18.
+The comparator corpus is a seeded random sample drawn from the **whole** matching
+literature (61,533 mouse papers, 40,222 rat, 7,399 fly), not from the most recent slice —
+see the warning below about what happens otherwise.
+
+| Mechanism | Panel | Comparators | Enrichment | q | Earlier sample |
+|---|---|---|---|---|---|
+| diapause | 2.5% | 0.0% | ≥59× *(one species)* | 0.000 | ≥58× |
+| cancer resistance | 13.6% | 0.5% | **26×** | 0.000 | 22× |
+| hyaluronan | 3.3% | 0.2% | ~19× *(one species)* | 0.000 | ~13× |
+| telomere | 4.8% | 1.0% | 4.6× | 0.000 | 5.5× |
+| low-oxygen tolerance | 7.3% | 1.7% | 4.2× | 0.000 | 4.4× |
+| metabolic rate | 2.5% | 0.7% | 3.7× | 0.005 | 4.9× |
+| DNA repair | 9.3% | 3.1% | 3.0× | 0.000 | 4.8× |
+| epigenetics | 5.4% | 2.6% | 2.1× | 0.005 | 2.1× |
+| stem cells | 10.2% | 5.7% | 1.8× | 0.002 | 2.0× |
+
+**Trust the ranking of what is and is not enriched; do not quote the sizes.** The last column
+is the same measurement on a different random sample: the mouse and rat papers were redrawn
+almost completely (11 and 33 in common out of roughly 390 each), which was not planned as a
+replication but works as one. The same nine mechanisms were significant both times and none
+crossed over. The sizes moved by as much as half.
+
+For the other nine no difference survives correction, **including the four most-cited
+hallmarks of aging**: oxidative stress (0.93×), mitochondria (1.11×), proteostasis (1.23×)
+and inflammation (0.75×, q 0.069). **No mechanism is significantly depleted.**
+
+Cancer resistance is the one strong, broad result: across four species in three lineages.
+Diapause and hyaluronan come from **one species each** (killifish, naked mole-rat), so the
+report flags them — enrichment is not convergence, and the two are shown side by side.
+
+Papers whose only word on a mechanism is that it had **no effect** are left out of the rates
+and listed under the table (six comparator papers and two panel papers for oxidative stress,
+for example). A paper that reports both counts as a mention.
+
+A rate is the share of papers the extractor has **read**. A database from before this feature
+needs `cora setup` once, which fetches the comparators and reads everything again; until then
+the report says there is nothing to compare against.
+
+### A worked example of why the comparator sample matters
+
+An earlier version of this table reported five mechanisms as *significantly depleted* in
+long-lived animals — senescence at 0.38×, inflammation 0.43×, apoptosis 0.45×, nutrient
+sensing 0.54×, extracellular matrix 0.56×, every one at q < 0.001. **All five were
+artifacts, and none survives.** The cause: PubMed caps one query at 9,999 ids and refuses
+to page past it, so the comparator sample had been drawn from the 9,999 *newest* mouse and
+rat papers rather than from all 61,549. Senescence and inflammation are exactly the topics
+whose study has grown fastest, so the recent slice overrepresented them — and
+overrepresenting a mechanism among the comparators manufactures an apparent depletion in
+the panel. Sampling from the full date-partitioned universe erases all five:
+
+| Mechanism | Recent-slice comparators | Full-universe comparators |
+|---|---|---|
+| senescence | 0.38×, q 0.000 | 0.91×, q 0.796 |
+| inflammation | 0.43×, q 0.000 | 0.78×, q 0.130 |
+| apoptosis | 0.45×, q 0.000 | 0.72×, q 0.260 |
+| nutrient sensing | 0.54×, q 0.000 | 0.80×, q 0.260 |
+| extracellular matrix | 0.56×, q 0.000 | 0.92×, q 0.796 |
+
+The enrichments held. (The right-hand column is from the first full-universe sample; the
+table above is from the second.)
+
+**Who is in the comparator corpus matters as much as how it is sampled.** Searching `rats`
+also finds mole-rats, `dogs` finds prairie dogs, and `hibernat*` finds "hibernating
+myocardium", a heart condition that made up 134 of the 194 pig papers in the hibernation
+topic. Those are now excluded. Hibernation is still the weakest of the five comparisons,
+because few people write about hibernation in animals that do not hibernate: only 28 pig
+papers remain, and the report says to read that topic's ratios as a lead, not a result.
+On a clean run it reports neuroprotection as strongly depleted in hibernators (0.18×, q 0.000).
+That is not biology: 37 of the 42 comparator papers behind it are about injuries such as stroke,
+or about a hibernation-like state induced to treat them.
+
+**The other four topics are beta, and two things about their tables mislead.** Each has been
+run once, cleanly, against live PubMed.
+
+- *Some rows are the topic itself.* "Cancer resistance" at 16× in the cancer-resistance topic,
+  "blastema" at 31× in regeneration and "hypoxia" in low-oxygen tolerance mostly say that the
+  search worked. The informative rows are the others: DNA repair (6.0×) and tumor suppressors
+  (4.7×) in cancer resistance, metabolic rate (22×) and ion-channel arrest (4.6×) in
+  low-oxygen tolerance.
+- *Their depletions are probably the comparator literature.* Unlike aging, these topics do show
+  significant ones: apoptosis at 0.28× in low-oxygen tolerance, inflammation at 0.33× in
+  regeneration. Rats and mice are where stroke, wounds and tumors are studied, which is what
+  produced the hibernation result above. Only that one has been traced paper by paper.
+
+What this still cannot settle: the comparator corpus is a sample of 400 per species, so a
+rate near 0.5% rests on a handful of papers and the report marks those ratios as coarse;
+the lexicon counts mentions, not measured effects; and the killifish in the panel is
+itself short-lived. Each topic states its own caveat in the report.
 
 ## Graph-lite convergence
 

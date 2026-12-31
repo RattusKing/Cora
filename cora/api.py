@@ -8,7 +8,7 @@ from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 
-from . import config, connect, db, generate, ledger, metrics, recheck, topics
+from . import config, connect, db, generate, ingest, ledger, metrics, recheck, topics
 from .card import export_draft, render_tight
 from .llm import get_llm
 
@@ -47,7 +47,7 @@ class CheckBody(BaseModel):
 def _doc_meta(conn, card) -> dict[str, dict]:
     docs = db.docs_by_pmid(conn, [e.pmid for e in card.draft.evidence], fulltext=False)
     return {
-        p: {"title": d.get("title"), "pub_year": d.get("pub_year"), "species": d.get("species", []), "journal": d.get("journal"), "flags": d.get("flags", [])}
+        p: {"title": d.get("title"), "pub_year": d.get("pub_year"), **db.species_labels(d), "journal": d.get("journal"), "flags": d.get("flags", [])}
         for p, d in docs.items()
     }
 
@@ -122,15 +122,21 @@ def create_app(db_path: str | None = None, recheck_runner=None) -> FastAPI:
         registry = topics.all_topics(c)
         enabled = topics.resolve(None, c)
         counts = db.count_docs_by_topic(c)
-        have = db.ingested_pairs(c)
+        have = ingest.up_to_date_pairs(c)
         out = [
             {
                 "key": k, "name": t.name, "question": t.question, "status": t.status,
                 "builtin": t.builtin, "note": t.note, "species": list(t.species),
                 "mechanisms": list(t.mechanisms), "lineage_rank": t.lineage_rank,
                 "trait_source": t.trait_source, "docs": counts.get(k, 0),
-                "ingested_pairs": sum(1 for p in topics.pairs([k], None, c) if p in have),
-                "n_pairs": len(t.species), "enabled": k in enabled,
+                # Panel pairs only, on both sides: counting comparator pairs in the
+                # numerator made a part-ingested topic read 11 of 8, and the web badge
+                # that warns about missing panel species then stopped firing.
+                "ingested_pairs": sum(1 for p in topics.pairs([k], None, c, controls=False) if p in have),
+                "n_pairs": len(t.species),
+                "ingested_comparator_pairs": sum(
+                    1 for p in topics.pairs([k], None, c) if p in have and p[1] in config.CONTROL_SPECIES),
+                "n_comparator_pairs": len(t.controls), "enabled": k in enabled,
             }
             for k, t in registry.items()
         ]
@@ -146,7 +152,8 @@ def create_app(db_path: str | None = None, recheck_runner=None) -> FastAPI:
             c.close()
             raise HTTPException(status_code=400, detail=str(e))
         db.set_enabled_topics(c, keys)
-        missing = [f"{t}/{s}" for t, s in topics.pairs(keys, None, c) if (t, s) not in db.ingested_pairs(c)]
+        have = ingest.up_to_date_pairs(c)
+        missing = [f"{t}/{s}" for t, s in topics.pairs(keys, None, c) if (t, s) not in have]
         c.close()
         return {"enabled": keys, "not_ingested": missing}
 
@@ -305,23 +312,38 @@ def create_app(db_path: str | None = None, recheck_runner=None) -> FastAPI:
             c.close()
             return {"rows": [], "text": "no findings yet - run `cora graph build`", "findings": 0}
         try:
-            rows = graph.converge(c, min_tier=min_tier, perms=perms, topic_keys=topic)
+            tks = topics.resolve(topic, c)
+            rows = graph.converge(c, min_tier=min_tier, perms=perms, topic_keys=tks)
         except topics.TopicError as e:
             c.close()
             raise HTTPException(status_code=400, detail=str(e))
-        out = {"rows": [r for r in rows if r["n_lineages"] >= min_lineages], "text": graph.render_convergence(rows, min_lineages=min_lineages), "findings": graph.findings_count(c)}
+        out = {"rows": [r for r in rows if r["n_lineages"] >= min_lineages],
+               "enrichment_text": graph.render_enrichment_by_topic(c, tks, min_tier=min_tier),
+               "text": graph.render_convergence(rows, min_lineages=min_lineages),
+               "findings": graph.findings_count(c)}
         c.close()
         return out
 
     @app.get("/api/graph/mechanism/{mechanism}")
-    def get_mechanism(mechanism: str):
+    def get_mechanism(mechanism: str, topic: list[str] | None = Query(default=None)):
         from . import graph
 
         c = conn()
-        rows = graph.mechanism_detail(c, mechanism)
+        # Topic-scoped deliberately: that is the only branch that limits findings to the
+        # panel, and without it this endpoint serves comparator findings - with their
+        # verbatim quotes - to a caller that may put them on a card.
+        # `topics.resolve`, not `enabled_topics() or None`: the setting is absent on a
+        # database built by `setup.run(conn)` with no topics, and None selects the one
+        # branch with no panel filter - which serves comparator findings with their quotes.
+        try:
+            tks = topics.resolve(topic, c)
+        except topics.TopicError as e:
+            c.close()
+            raise HTTPException(status_code=400, detail=str(e))
+        rows = graph.mechanism_detail(c, mechanism, topic_keys=tks)
         c.close()
         if not rows:
-            raise HTTPException(status_code=404, detail=f"no findings for {mechanism}")
+            raise HTTPException(status_code=404, detail=f"no findings for {mechanism} in {', '.join(tks)}")
         return {"mechanism": mechanism, "label": graph.MECHANISMS.get(mechanism, {}).get("label", mechanism), "findings": rows}
 
     @app.post("/api/recheck")

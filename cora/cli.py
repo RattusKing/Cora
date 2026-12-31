@@ -84,7 +84,31 @@ def cmd_init(args):
     conn.close()
 
 
+def _prompt_controls(default_hint: str = "mouse, rat") -> list[str]:
+    """Ask for comparators when adding a topic interactively.
+
+    Without this, a topic created the documented way got `controls=()` and `enrichment`
+    answered "this topic has no comparator species" for ever - leaving it with only the
+    breadth statistic this feature exists to replace.
+    """
+    print("\ncomparator species: animals WITHOUT the trait, asked the same question.")
+    print("  They are counted against the panel and never quoted as evidence. Without")
+    print("  them Cora can only report breadth, which is close to uninformative.")
+    print(f"  available: {', '.join(sorted(config.CONTROL_SPECIES))}  (e.g. {default_hint})")
+    raw = input("  comparators (comma-separated, blank for none): ").strip()
+    keys = [k.strip() for k in raw.split(",") if k.strip()]
+    bad = [k for k in keys if k not in config.CONTROL_SPECIES]
+    if bad:
+        sys.exit(f"not comparator species: {', '.join(bad)} "
+                 f"(known: {', '.join(sorted(config.CONTROL_SPECIES))})")
+    return keys
+
+
 def _validate_species(keys):
+    # Comparators are accepted here. `cora ingest --topic aging --species mouse` is the
+    # command `recheck` tells the user to run to re-sample one, and `cora setup` and
+    # `graph build` both need them: only RETRIEVAL has nothing to return for a comparator,
+    # and that is rejected in `connect`, where it happens.
     for k in keys:
         if k not in config.SPECIES:
             sys.exit(f"unknown species key {k!r}; known: {', '.join(config.SPECIES)}")
@@ -105,7 +129,11 @@ def cmd_ingest(args):
     keys = args.species
     if keys:
         _validate_species(keys)
-    results = ingest.ingest_all(conn, keys, topic_keys=tks)
+    try:
+        results = ingest.ingest_all(conn, keys, topic_keys=tks)
+    except ingest.IngestIncomplete as e:
+        conn.close()
+        sys.exit(str(e))
     for r in results:
         print(f"{r['topic']}/{r['species']}: {r['stored']} abstracts stored ({r['dropped_no_abstract']} had no abstract)")
     print(f"manifest: {config.MANIFEST_PATH}")
@@ -122,9 +150,12 @@ def cmd_fulltext(args):
         _print_fulltext_status(conn, tks)
         conn.close()
         return
+    # Comparator papers are counted, never quoted, so there is nothing to read their
+    # bodies for: fetching them would mean ~1,172 PMC requests whose text can never reach
+    # a card, and would then deflate the coverage figure it is measured against.
     pmids = [r["pmid"] for r in conn.execute(
         f"""SELECT DISTINCT pmid FROM doc_topic WHERE topic_key IN ({','.join('?' * len(tks))})
-            ORDER BY pmid""", tks).fetchall()]
+            AND {db.not_control_only_sql('pmid')} ORDER BY pmid""", tks).fetchall()]
     if not pmids:
         conn.close()
         sys.exit(f"no abstracts stored for {', '.join(tks)} - run `cora ingest` first")
@@ -231,6 +262,12 @@ def cmd_recheck(args):
     keys = args.species
     if keys:
         _validate_species(keys)
+    asked_ctl = [k for k in (keys or ()) if k in config.CONTROL_SPECIES]
+    if asked_ctl:
+        # A re-check never tops up a comparator sample - that would reintroduce the
+        # recency bias the seeded sampling exists to remove - so naming one does nothing.
+        print(f"note: {', '.join(asked_ctl)} skipped - a re-check never tops up a comparator "
+              f"sample (re-draw it with `cora ingest --species {asked_ctl[0]}` instead)")
     report = recheck.run(conn, keys, k=args.k, log=print if args.verbose else _quiet, topic_keys=tks)
     cards = {r["card"].id: r["card"] for r in ledger.list_cards(conn, include_archived=False, limit=10000)}
     print(recheck.render_report(report, cards))
@@ -441,7 +478,51 @@ def cmd_species(args):
         print("AnAge not loaded yet - run `cora anage` to fetch lifespan records (docs counts below are still real)")
     print(f"topics: {', '.join(tks)}")
     print(anage.render_summary(anage.panel_summary(conn, topic_keys=tks)))
+    _print_comparators(conn, tks)
     conn.close()
+
+
+def _print_comparators(conn, tks: list[str]) -> None:
+    """The other half of the panel: the animals it is measured against.
+
+    Shown here because a panel on its own cannot answer Cora's question. Measured on the
+    aging corpus, fourteen of eighteen mechanisms appear in every ordinary-lifespan
+    species too, so what the panel is compared against is not a footnote.
+    """
+    from . import config, db, topics as topics_mod
+
+    ctl = topics_mod.controls_for(tks, conn)
+    if not ctl:
+        print("\ncomparators: none for these topics - their enrichment cannot be computed")
+        return
+    print("\ncomparators (animals WITHOUT the trait; counted, never quoted as evidence)")
+    marks = ",".join("?" * len(tks))
+
+    def papers(key: str) -> int:
+        # Scoped to the enabled topics, like every other count here: rat's aging papers
+        # are not evidence about how much hibernation literature Cora holds for it.
+        return conn.execute(
+            f"""SELECT COUNT(DISTINCT s.pmid) AS n FROM doc_species s
+                JOIN doc_topic t ON t.pmid = s.pmid
+                WHERE s.species_key = ? AND t.topic_key IN ({marks})""",
+            [key] + list(tks),
+        ).fetchone()["n"]
+
+    counts = {key: papers(key) for key in ctl}
+    for key in ctl:
+        sp = config.SPECIES[key]
+        print(f"  {sp.name:<16}{counts[key]:>6} papers  {sp.control_reason}")
+    missing = [k for k in ctl if not counts[k]]
+    if missing:
+        # Paired with a topic that actually lists it: `--topic aging --species pig` yields
+        # no pairs at all and exits having done nothing, which reads as success.
+        owner = {}
+        for tk in tks:
+            for c in topics_mod.get(tk, conn).controls:
+                owner.setdefault(c, tk)
+        first = missing[0]
+        print(f"  not fetched yet: {', '.join(missing)} - run "
+              f"`cora ingest --topic {owner.get(first, tks[0])} --species {first}`")
 
 
 def cmd_graph(args):
@@ -465,7 +546,14 @@ def cmd_graph(args):
     elif args.graph_cmd == "converge":
         if graph.findings_count(conn) == 0:
             sys.exit("no findings yet - run `cora graph build` first")
-        rows = graph.converge(conn, min_tier=args.min_tier, perms=args.perms, extractor=args.extractor, topic_keys=_topics_or_exit(conn, args.topic))
+        tks = _topics_or_exit(conn, args.topic)
+        rows = graph.converge(conn, min_tier=args.min_tier, perms=args.perms, extractor=args.extractor, topic_keys=tks)
+        # By topic: each block is its own single-topic comparison, so its species and
+        # lineage columns belong to the topic in its heading.
+        enr = graph.render_enrichment_by_topic(conn, tks, min_tier=args.min_tier)
+        if enr:
+            print(enr)
+            print()
         print(graph.render_convergence(rows, min_lineages=args.min_lineages))
     elif args.graph_cmd == "show":
         rows = graph.mechanism_detail(conn, args.mechanism, extractor=args.extractor, topic_keys=_topics_or_exit(conn, args.topic))
@@ -481,6 +569,8 @@ def cmd_graph(args):
 
 
 def cmd_topics(args):
+    from . import ingest
+
     conn = _conn(args)
     registry = topics.all_topics(conn)
     counts = db.count_docs_by_topic(conn)
@@ -529,21 +619,30 @@ def cmd_topics(args):
             sys.exit(str(e))
         db.set_enabled_topics(conn, keys)
         print("enabled topics:", ", ".join(keys))
-        missing = [p for p in topics.pairs(keys, None, conn) if p not in db.ingested_pairs(conn)]
+        have = ingest.up_to_date_pairs(conn)
+        missing = [p for p in topics.pairs(keys, None, conn) if p not in have]
         if missing:
-            print(f"{len(missing)} topic/species pairs are not ingested yet - run `cora setup` to fetch them")
+            print(f"{len(missing)} topic/species pairs are not ingested yet, or were with older search terms - run `cora setup` to fetch them")
         conn.close()
         return
 
     print(topics.render_picker(registry, enabled=db.enabled_topics(conn), counts=counts))
     for key, t in registry.items():
-        pairs = topics.pairs([key], None, conn)
-        have = db.ingested_pairs(conn)
+        # Panel pairs against a panel count: mixing in comparator pairs printed
+        # "species 8 (11/11 ingested)", the same mismatch fixed in the API and connector.
+        have = ingest.up_to_date_pairs(conn)
+        pairs = topics.pairs([key], None, conn, controls=False)
         n_ready = sum(1 for p in pairs if p in have)
+        ctl_pairs = [p for p in topics.pairs([key], None, conn) if p[1] in config.CONTROL_SPECIES]
+        n_ctl_ready = sum(1 for p in ctl_pairs if p in have)
         lineages = len({config.SPECIES_PHYLUM.get(s) if t.lineage_rank == "phylum" else config.SPECIES_CLASS.get(s) for s in t.species})
         print(f"\n{key}  [{t.status}{'' if t.builtin else ', custom'}]  {t.name}")
         print(f"  question    {t.question}")
         print(f"  species     {len(t.species)} ({n_ready}/{len(pairs)} ingested): {', '.join(t.species)}")
+        # Shown, because a topic's comparators are half of what its enrichment rests on and
+        # `cora topics` never mentioned them at all.
+        print(f"  comparators {len(t.controls)} ({n_ctl_ready}/{len(ctl_pairs)} ingested): "
+              + (", ".join(t.controls) or "none - no enrichment can be computed"))
         print(f"  lineages    {lineages} distinct {t.lineage_rank}-level lineage{'s' if lineages != 1 else ''} in the panel"
               + ("  (convergence across lineages cannot be informative here)" if lineages < 2 else ""))
         print(f"  mechanisms  {len(t.mechanisms)}: {', '.join(t.mechanisms)}")
@@ -574,7 +673,7 @@ def _add_topic(conn, args):
             key = input("key (lowercase, e.g. venom_analgesia): ").strip()
             name = input("name (e.g. Venom-derived painkillers): ").strip()
             question = input("one-line question: ").strip()
-            print(f"\nknown species keys: {', '.join(config.SPECIES)}")
+            print(f"\nknown panel species: {', '.join(k for k in config.SPECIES if k not in config.CONTROL_SPECIES)}")
             species = [s for s in input("species (space-separated keys): ").replace(",", " ").split() if s]
             print(f"\nknown mechanisms: {', '.join(_graph_mechanisms())}")
             mechs = [m for m in input("mechanisms (space-separated keys): ").replace(",", " ").split() if m]
@@ -585,11 +684,27 @@ def _add_topic(conn, args):
         unknown_sp = [s for s in species if s not in config.SPECIES]
         if unknown_sp:
             sys.exit(f"unknown species: {', '.join(unknown_sp)} (add them to cora/config.py first)")
+        # Checked here rather than at the end: `custom_topic` rejects it too, but by then
+        # `sys.exit` has discarded every answer the user typed.
+        as_panel = [s for s in species if s in config.CONTROL_SPECIES]
+        if as_panel:
+            sys.exit(f"{', '.join(as_panel)} {'is a comparator' if len(as_panel) == 1 else 'are comparators'}"
+                     " and cannot be in a panel - they are what the panel is measured"
+                     " against. The comparator prompt comes next.")
         unknown_m = [m for m in mechs if m not in _graph_mechanisms()]
         if unknown_m:
             sys.exit(f"unknown mechanisms: {', '.join(unknown_m)}")
         try:
-            spec = tp.custom_topic(key=key, name=name, question=question, terms=terms, species=species, mechanisms=mechs)
+            controls = _prompt_controls()
+        except (EOFError, KeyboardInterrupt):
+            sys.exit("cancelled")
+        try:
+            spec = tp.custom_topic(key=key, name=name, question=question, terms=terms,
+                                   species=species, mechanisms=mechs, controls=controls,
+                                   # Left empty: a non-empty note is printed to the
+                                   # reader as `caveat:`, and a placeholder there shows an
+                                   # author to-do as if it were a limitation of the data.
+                                   control_note="")
         except tp.TopicError as e:
             sys.exit(str(e))
 
@@ -619,25 +734,18 @@ def _add_topic(conn, args):
             # No terminal to ask at: storing a topic that finds nothing would look like it
             # worked and then return no cards. Refuse, and say how to override.
             sys.exit("not stored - fix the species or the terms, or re-run with --force")
-    # Re-adding or editing a topic whose query changed must re-fetch: the abstracts already
-    # stored were collected under the OLD terms, and `cora setup` skips any pair it has
-    # already ingested, so nothing else would ever notice.
-    previous = registry_of(conn).get(spec.key)
-    changed = previous is not None and (previous.terms != spec.terms or set(previous.species) != set(spec.species))
     db.save_custom_topic(conn, spec.key, tp.to_json(spec))
-    if changed:
-        n = db.forget_ingest_state(conn, spec.key)
-        print(f"\nits query changed, so {n} topic/species pair(s) are marked un-ingested and will be fetched again.")
+    # Each pair's record keeps the search that collected it, so `cora setup` sees which ones no
+    # longer match. Clearing the records instead lost that, and re-fetched pairs that had not changed.
+    stale = ingest.changed_terms(conn, topics.pairs([spec.key], None, conn))
+    if stale:
+        print(f"\nits query changed, so {len(stale)} topic/species pair(s) will be fetched again.")
     enabled = db.enabled_topics(conn) or [topics.DEFAULT_TOPIC]
     if spec.key not in enabled:
         enabled = enabled + [spec.key]
     db.set_enabled_topics(conn, enabled)
     print(f"\nstored custom topic {spec.key!r} and enabled it. Run `cora setup` to fetch its abstracts.")
     print(f"share it: cora topics --export {spec.key} > {spec.key}.json")
-
-
-def registry_of(conn):
-    return topics.all_topics(conn)
 
 
 def _graph_mechanisms() -> list[str]:

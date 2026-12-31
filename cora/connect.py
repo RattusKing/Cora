@@ -26,7 +26,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from . import config, db, graph, ledger, metrics, pmc, recheck, retrieve, topics
+from . import config, db, graph, ingest, ledger, metrics, pmc, recheck, retrieve, topics
 from .card import (
     Card,
     CardDraft,
@@ -104,7 +104,7 @@ def corpus_status(conn) -> dict:
     """What this Cora install actually holds, so the caller can orient itself."""
     tks = topics.resolve(None, conn)
     registry = topics.all_topics(conn)
-    have = db.ingested_pairs(conn)
+    have = ingest.up_to_date_pairs(conn)
     by_topic = db.count_docs_by_topic(conn)
     return {
         "enabled_topics": tks,
@@ -116,8 +116,12 @@ def corpus_status(conn) -> dict:
                 "status": registry[k].status,
                 "abstracts": by_topic.get(k, 0),
                 "species": list(registry[k].species),
-                "ingested_pairs": sum(1 for p in topics.pairs([k], None, conn) if p in have),
+                # Panel pairs on both sides, so a part-ingested topic cannot read 11 of 8.
+                "ingested_pairs": sum(1 for p in topics.pairs([k], None, conn, controls=False) if p in have),
                 "total_pairs": len(registry[k].species),
+                "comparators": list(registry[k].controls),
+                "ingested_comparator_pairs": sum(
+                    1 for p in topics.pairs([k], None, conn) if p in have and p[1] in config.CONTROL_SPECIES),
             }
             for k in tks
         ],
@@ -159,6 +163,16 @@ def search(conn, query: str, topic_keys: list[str] | None = None,
     unknown = [s for s in panel if s not in config.SPECIES]
     if unknown:
         raise ConnectorError(f"unknown species: {', '.join(unknown)}")
+    # Comparator keys are IN `config.SPECIES`, so they passed this guard and then matched
+    # nothing, because retrieval strips them: the caller saw "0 results" on a corpus of
+    # 1,144 mouse papers, or advice to run `cora setup`, which cannot help.
+    asked_controls = [s for s in panel if s in config.CONTROL_SPECIES]
+    if asked_controls:
+        raise ConnectorError(
+            f"{', '.join(asked_controls)} {'is a comparator' if len(asked_controls) == 1 else 'are comparators'}"
+            " - counted against the panel, never quoted as evidence, so there is nothing"
+            " to retrieve. Use `convergence` to see what the comparison says."
+        )
     index = build_index(conn, panel, tks)
     hits = index.search(query, k=max(1, min(k, 25)), species_keys=panel)
     # The index does not carry sections, so ask the database directly rather than read a
@@ -174,7 +188,7 @@ def search(conn, query: str, topic_keys: list[str] | None = None,
                 "title": d.get("title", ""),
                 "year": d.get("pub_year"),
                 "journal": d.get("journal"),
-                "species": d.get("species", []),
+                **db.species_labels(d),
                 "topics": d.get("topics", []),
                 "publication_types": d.get("pub_types") or [],
                 "flags": d.get("flags") or [],
@@ -232,7 +246,7 @@ def read_paper(conn, pmid: str, kind: str | None = None, query: str | None = Non
         "title": doc.get("title", ""),
         "year": doc.get("pub_year"),
         "journal": doc.get("journal"),
-        "species": doc.get("species", []),
+        **db.species_labels(doc),
         "url": PUBMED.format(pmid),
         "abstract": doc.get("abstract", ""),
     }
@@ -327,6 +341,16 @@ def search_passages(conn, query: str, topic_keys: list[str] | None = None,
     unknown = [s for s in panel if s not in config.SPECIES]
     if unknown:
         raise ConnectorError(f"unknown species: {', '.join(unknown)}")
+    # Comparator keys are IN `config.SPECIES`, so they passed this guard and then matched
+    # nothing, because retrieval strips them: the caller saw "0 results" on a corpus of
+    # 1,144 mouse papers, or advice to run `cora setup`, which cannot help.
+    asked_controls = [s for s in panel if s in config.CONTROL_SPECIES]
+    if asked_controls:
+        raise ConnectorError(
+            f"{', '.join(asked_controls)} {'is a comparator' if len(asked_controls) == 1 else 'are comparators'}"
+            " - counted against the panel, never quoted as evidence, so there is nothing"
+            " to retrieve. Use `convergence` to see what the comparison says."
+        )
     index = retrieve.build_passage_index(conn, topic_keys=tks, species_keys=panel)
     hits = index.search(query, k=max(1, min(k, 25)), kinds=[kind] if kind else None,
                         species_keys=panel)
@@ -340,7 +364,7 @@ def search_passages(conn, query: str, topic_keys: list[str] | None = None,
                 "pmid": p["pmid"],
                 "title": p.get("title", ""),
                 "year": p.get("pub_year"),
-                "species": p.get("species", []),
+                **db.species_labels(p),
                 "section": p.get("path", ""),
                 "section_kind": p.get("kind", ""),
                 "url": PUBMED.format(p["pmid"]),
@@ -431,7 +455,7 @@ def submit_card(
     docs_map = db.docs_by_pmid(conn, sorted({p for p in cited if p}))
     support: dict[str, list[str]] = {}
     for item in items:
-        for sp in docs_map.get(item.pmid, {}).get("species", []):
+        for sp in docs_map.get(item.pmid, {}).get("panel_species", []):
             support.setdefault(sp, []).append(item.pmid)
 
     draft = CardDraft(
@@ -455,12 +479,12 @@ def submit_card(
     # No model judge: the caller's own model must not grade its own pattern. The mechanical
     # strength check runs alone and the card is marked for the human.
     sources = [
-        {"pmid": e.pmid, "quote": e.quote, "species": docs_map.get(e.pmid, {}).get("species", [])}
+        {"pmid": e.pmid, "quote": e.quote, "species": docs_map.get(e.pmid, {}).get("panel_species", [])}
         for e in filtered.evidence
     ]
     pc = check_pattern(filtered.pattern, sources, None)
 
-    species_scope = sorted({s for e in filtered.evidence for s in docs_map.get(e.pmid, {}).get("species", [])})
+    species_scope = sorted({s for e in filtered.evidence for s in docs_map.get(e.pmid, {}).get("panel_species", [])})
     band = evidence_band(filtered.evidence, docs_map)
     why, flags = apply_steering(band, db.count_docs_by_species(conn, tks), species_scope or topics.species_for(tks, conn))
     if not filtered.evidence:
@@ -722,7 +746,8 @@ def list_topics(conn) -> dict:
 def set_topics(conn, topic_keys: list[str]) -> dict:
     keys = topics.resolve(topic_keys, conn)
     db.set_enabled_topics(conn, keys)
-    missing = [f"{t}/{s}" for t, s in topics.pairs(keys, None, conn) if (t, s) not in db.ingested_pairs(conn)]
+    have = ingest.up_to_date_pairs(conn)
+    missing = [f"{t}/{s}" for t, s in topics.pairs(keys, None, conn) if (t, s) not in have]
     return {"enabled": keys, "not_ingested": missing,
             "note": "run `cora setup` in a terminal to fetch anything not ingested" if missing else ""}
 
@@ -735,6 +760,7 @@ def convergence(conn, topic_keys: list[str] | None = None, min_lineages: int = 2
     return {
         "topics": tks,
         "rows": [r for r in rows if r["n_lineages"] >= min_lineages],
+        "enrichment": graph.render_enrichment_by_topic(conn, tks),
         "text": graph.render_convergence(rows, min_lineages=min_lineages),
         "note": "computed by Cora from gate-verified findings; p_perm is a permutation null, "
                 "and a high p means the mechanism's spread across lineages is unremarkable",
@@ -798,7 +824,7 @@ def _card_detail(conn, card: Card) -> dict:
                 "note": e.note,
                 "title": docs.get(e.pmid, {}).get("title", ""),
                 "year": docs.get(e.pmid, {}).get("pub_year"),
-                "species": docs.get(e.pmid, {}).get("species", []),
+                **db.species_labels(docs.get(e.pmid, {})),
                 "flags": docs.get(e.pmid, {}).get("flags", []),
                 "url": PUBMED.format(e.pmid),
             }

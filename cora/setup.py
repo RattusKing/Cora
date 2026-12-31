@@ -74,17 +74,27 @@ def run(
     if "ingest" in skip:
         res.add("ingest", "skipped", "--skip ingest")
     else:
-        have = db.ingested_pairs(conn)
+        # A pair fetched with search terms that have since changed is not done either: leaving
+        # it would compare a panel and its comparators collected by different searches.
+        have = ingest.up_to_date_pairs(conn)
         todo = list(pairs) if refresh else [p for p in pairs if p not in have]
         if not todo:
             res.add("ingest", "skipped", f"all {len(pairs)} topic/species pairs already ingested (use --refresh to re-fetch; new papers arrive via `cora recheck`)")
         else:
             log(f"[setup] ingesting {len(todo)} topic/species pairs from PubMed")
             try:
-                before = db.count_docs(conn)
+                # Counted with comparators: an existing install re-running setup after
+                # comparators were added has exactly those pairs to do, and the panel-only
+                # count would report "0 new abstracts" after storing about 1,200.
+                before = db.count_docs(conn, include_controls=True)
                 ingest.ingest_all(conn, log=log, search_fn=search_fn, fetch_fn=fetch_fn, pairs=todo)
-                added = db.count_docs(conn) - before
-                res.add("ingest", "ok", f"{added} new unique abstracts for {len(todo)} topic/species pairs")
+                added = db.count_docs(conn, include_controls=True) - before
+                # Both counts over the same set: a panel-only abstract count beside a
+                # panel-plus-comparator pair count does not describe one thing.
+                n_ctl_pairs = sum(1 for _, sk in todo if sk in config.CONTROL_SPECIES)
+                scope = (f"{len(todo)} topic/species pairs"
+                         + (f" ({n_ctl_pairs} of them comparators)" if n_ctl_pairs else ""))
+                res.add("ingest", "ok", f"{added} new unique abstracts for {scope}")
             except Exception as e:  # network, NCBI outage
                 res.add("ingest", "failed", f"{type(e).__name__}: {e}")
 

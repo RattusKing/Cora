@@ -164,7 +164,7 @@ def test_choosing_a_topic_is_remembered_and_scopes_the_ingest(fresh):
     res = setup.run(conn, skip={"anage"}, topic_keys=["regeneration"], search_fn=pm.search, fetch_fn=pm.fetch, log=lambda *a, **k: None)
     assert res.ok and db.enabled_topics(conn) == ["regeneration"]
     # only regeneration species were searched, with the regeneration terms
-    assert set(pm.searched) <= set(topics.BUILTIN["regeneration"].species)
+    assert set(pm.searched) <= set(topics.BUILTIN["regeneration"].all_species)
     assert pm.terms and all("regenerat" in t for t in pm.terms)
     assert "no enabled topic uses the AnAge lifespan table" not in next(s.detail for s in res.steps if s.name == "anage")
     # a later run with no topic given reuses the remembered choice
@@ -191,6 +191,6 @@ def test_adding_a_topic_ingests_only_the_new_pairs(fresh):
     setup.run(conn, skip={"anage"}, topic_keys=["aging", "cancer_resistance"], search_fn=pm.search, fetch_fn=pm.fetch, log=lambda *a, **k: None)
     # the aging pairs are already ingested; only cancer_resistance species that are not
     # shared with aging are fetched again
-    shared = set(topics.BUILTIN["aging"].species) & set(topics.BUILTIN["cancer_resistance"].species)
-    assert set(pm.searched) <= set(topics.BUILTIN["cancer_resistance"].species)
+    shared = set(topics.BUILTIN["aging"].all_species) & set(topics.BUILTIN["cancer_resistance"].all_species)
+    assert set(pm.searched) <= set(topics.BUILTIN["cancer_resistance"].all_species)
     assert shared <= set(pm.searched)  # a shared species IS re-queried under the new topic
