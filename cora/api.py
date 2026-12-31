@@ -8,7 +8,7 @@ from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 
-from . import config, connect, db, generate, ledger, metrics, recheck, topics
+from . import config, connect, db, generate, ingest, ledger, metrics, recheck, topics
 from .card import export_draft, render_tight
 from .llm import get_llm
 
@@ -122,7 +122,7 @@ def create_app(db_path: str | None = None, recheck_runner=None) -> FastAPI:
         registry = topics.all_topics(c)
         enabled = topics.resolve(None, c)
         counts = db.count_docs_by_topic(c)
-        have = db.ingested_pairs(c)
+        have = ingest.up_to_date_pairs(c)
         out = [
             {
                 "key": k, "name": t.name, "question": t.question, "status": t.status,
@@ -152,7 +152,8 @@ def create_app(db_path: str | None = None, recheck_runner=None) -> FastAPI:
             c.close()
             raise HTTPException(status_code=400, detail=str(e))
         db.set_enabled_topics(c, keys)
-        missing = [f"{t}/{s}" for t, s in topics.pairs(keys, None, c) if (t, s) not in db.ingested_pairs(c)]
+        have = ingest.up_to_date_pairs(c)
+        missing = [f"{t}/{s}" for t, s in topics.pairs(keys, None, c) if (t, s) not in have]
         c.close()
         return {"enabled": keys, "not_ingested": missing}
 

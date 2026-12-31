@@ -569,6 +569,8 @@ def cmd_graph(args):
 
 
 def cmd_topics(args):
+    from . import ingest
+
     conn = _conn(args)
     registry = topics.all_topics(conn)
     counts = db.count_docs_by_topic(conn)
@@ -617,9 +619,10 @@ def cmd_topics(args):
             sys.exit(str(e))
         db.set_enabled_topics(conn, keys)
         print("enabled topics:", ", ".join(keys))
-        missing = [p for p in topics.pairs(keys, None, conn) if p not in db.ingested_pairs(conn)]
+        have = ingest.up_to_date_pairs(conn)
+        missing = [p for p in topics.pairs(keys, None, conn) if p not in have]
         if missing:
-            print(f"{len(missing)} topic/species pairs are not ingested yet - run `cora setup` to fetch them")
+            print(f"{len(missing)} topic/species pairs are not ingested yet, or were with older search terms - run `cora setup` to fetch them")
         conn.close()
         return
 
@@ -627,7 +630,7 @@ def cmd_topics(args):
     for key, t in registry.items():
         # Panel pairs against a panel count: mixing in comparator pairs printed
         # "species 8 (11/11 ingested)", the same mismatch fixed in the API and connector.
-        have = db.ingested_pairs(conn)
+        have = ingest.up_to_date_pairs(conn)
         pairs = topics.pairs([key], None, conn, controls=False)
         n_ready = sum(1 for p in pairs if p in have)
         ctl_pairs = [p for p in topics.pairs([key], None, conn) if p[1] in config.CONTROL_SPECIES]

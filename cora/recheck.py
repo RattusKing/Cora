@@ -212,7 +212,7 @@ def render_report(report: Report, cards_by_id: dict[str, Card]) -> str:
     )
     for tk, sks in report.stale_terms.items():
         head += (f"\n! {tk}: search terms changed since {', '.join(sks)} "
-                 f"{'was' if len(sks) == 1 else 'were'} last fetched in full - run `cora ingest "
+                 f"{'was' if len(sks) == 1 else 'were'} last fetched, so NOT re-checked - run `cora ingest "
                  f"--topic {tk} --species {' '.join(sks)}`, then `cora graph build`")
     if report.flags_error:
         head += f"\n! retractions and corrections were NOT checked this time: {report.flags_error}"

@@ -26,7 +26,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from . import config, db, graph, ledger, metrics, pmc, recheck, retrieve, topics
+from . import config, db, graph, ingest, ledger, metrics, pmc, recheck, retrieve, topics
 from .card import (
     Card,
     CardDraft,
@@ -104,7 +104,7 @@ def corpus_status(conn) -> dict:
     """What this Cora install actually holds, so the caller can orient itself."""
     tks = topics.resolve(None, conn)
     registry = topics.all_topics(conn)
-    have = db.ingested_pairs(conn)
+    have = ingest.up_to_date_pairs(conn)
     by_topic = db.count_docs_by_topic(conn)
     return {
         "enabled_topics": tks,
@@ -746,7 +746,8 @@ def list_topics(conn) -> dict:
 def set_topics(conn, topic_keys: list[str]) -> dict:
     keys = topics.resolve(topic_keys, conn)
     db.set_enabled_topics(conn, keys)
-    missing = [f"{t}/{s}" for t, s in topics.pairs(keys, None, conn) if (t, s) not in db.ingested_pairs(conn)]
+    have = ingest.up_to_date_pairs(conn)
+    missing = [f"{t}/{s}" for t, s in topics.pairs(keys, None, conn) if (t, s) not in have]
     return {"enabled": keys, "not_ingested": missing,
             "note": "run `cora setup` in a terminal to fetch anything not ingested" if missing else ""}
 

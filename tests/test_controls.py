@@ -546,11 +546,11 @@ def test_a_part_ingested_topic_never_reports_more_pairs_than_it_has(fresh):
     """`ingested_pairs` counted comparator pairs against a panel-only total, so a topic
     read "11 of 8" - and the web badge that warns about missing panel species, guarded by
     `ingested < total`, then stopped firing while 3 panel species had no papers at all."""
-    from cora import connect
+    from cora import connect, ingest
 
     _seed(fresh, panel_hits=5, control_hits=5)
     for tk, sp in topics.pairs(["aging"], None, fresh):
-        db.record_ingest(fresh, tk, sp, "q", 1, 1)
+        db.record_ingest(fresh, tk, sp, ingest.build_query(config.SPECIES[sp], topics.BUILTIN[tk]), 1, 1)
     fresh.commit()
     db.set_enabled_topics(fresh, ["aging"])
     row = next(t for t in connect.corpus_status(fresh)["topics"] if t["key"] == "aging")
@@ -1538,17 +1538,37 @@ def test_changed_terms_release_papers_even_when_nothing_new_is_stored(fresh, fou
     assert _held(fresh) == []
 
 
-def test_a_recheck_does_not_hide_that_the_terms_changed(fresh):
+def test_a_recheck_never_mixes_two_searches(fresh):
+    """Papers found with new terms, added to a set collected with the old ones, stayed for good
+    once the terms were edited back: the recorded search matched again."""
     from dataclasses import replace
 
     from cora import ingest
 
-    sp, new = config.SPECIES["naked_mole_rat"], replace(topics.BUILTIN["aging"], terms="narrow")
+    sp, old = config.SPECIES["naked_mole_rat"], topics.BUILTIN["aging"]
+    new = replace(old, terms="narrow")
     quiet = dict(fetch_fn=_fetch, log=lambda *a: None)
-    ingest.ingest_species(fresh, sp, topics.BUILTIN["aging"], search_fn=lambda q: ["a", "b"], **quiet)
-    ingest.update_species(fresh, sp, None, new, search_fn=lambda q: ["a", "c"], **quiet)
+    ingest.ingest_species(fresh, sp, old, search_fn=lambda q: ["a", "b"], **quiet)
+    r = ingest.update_species(fresh, sp, None, new, search_fn=lambda q: ["a", "c"], **quiet)
+    assert r["new"] == [] and r["pmids"] == ["a", "b"] and r["query"] == ingest.build_query(sp, old)
+    assert _held(fresh) == ["a", "b"] and ingest.terms_changed(fresh, sp, new)
+    ingest.update_species(fresh, sp, None, old, search_fn=lambda q: ["a", "b", "d"], **quiet)
+    assert _held(fresh) == ["a", "b", "d"]
     ingest.ingest_species(fresh, sp, new, search_fn=lambda q: ["a", "c"], **quiet)
     assert _held(fresh) == ["a", "c"]
+
+
+def test_every_listing_says_a_pair_with_old_terms_is_not_ingested(fresh):
+    """They said everything was ingested, so nothing sent the user to `cora setup`."""
+    from cora import connect, ingest
+
+    for tk, sk in topics.pairs(["aging"], None, fresh):
+        db.record_ingest(fresh, tk, sk, ingest.build_query(config.SPECIES[sk], topics.BUILTIN[tk]), 1, 1)
+    assert connect.set_topics(fresh, ["aging"])["not_ingested"] == []
+    fresh.execute("UPDATE ingest_state SET query = 'old terms' WHERE species_key = 'hydra'"); fresh.commit()
+    assert connect.set_topics(fresh, ["aging"])["not_ingested"] == ["aging/hydra"]
+    db.record_ingest(fresh, "a_removed_topic", "hydra", "x", 1, 1)
+    assert ("aging", "hydra") not in ingest.up_to_date_pairs(fresh)
 
 
 def test_one_failing_pair_does_not_stop_the_others(monkeypatch, tmp_path, fresh):
@@ -1767,7 +1787,7 @@ def test_an_outage_stops_the_fetch_but_one_bad_pair_does_not(monkeypatch, tmp_pa
     monkeypatch.setattr(config, "MANIFEST_PATH", tmp_path / "manifest.json")
     pairs = topics.pairs(["aging"], None, fresh, controls=False)[:5]
     for error, up, tried in ((ingest.PubMedUnreachable("offline"), False, 1),
-                             (ingest.PubMedUnreachable("fetching is down"), True, 3),
+                             (ingest.PubMedUnreachable("this search timed out"), True, 5),
                              (RuntimeError("bad query"), False, 5)):
         monkeypatch.setattr(ingest, "_pubmed_answers", lambda: up)
         calls = []
@@ -1779,17 +1799,6 @@ def test_an_outage_stops_the_fetch_but_one_bad_pair_does_not(monkeypatch, tmp_pa
             ingest.ingest_all(fresh, search_fn=search, fetch_fn=_fetch, log=lambda *a: None, pairs=pairs)
         assert len(calls) == tried and str(e.value).count("not attempted") == 5 - tried
 
-    calls = []
-
-    def two_slow_ones(term):
-        calls.append(term)
-        if len(calls) < 3:
-            raise ingest.PubMedUnreachable("this search timed out")
-        return ["a"]
-    monkeypatch.setattr(ingest, "_pubmed_answers", lambda: True)
-    with pytest.raises(ingest.IngestIncomplete, match="2 of 5"):
-        ingest.ingest_all(fresh, search_fn=two_slow_ones, fetch_fn=_fetch, log=lambda *a: None, pairs=pairs)
-
 
 def test_being_refused_still_means_pubmed_is_up(monkeypatch):
     from cora import ingest
@@ -1798,8 +1807,16 @@ def test_being_refused_still_means_pubmed_is_up(monkeypatch):
         def get(*a, **k):
             if error:
                 raise error
+            return b""
         monkeypatch.setattr(ingest, "_get", get)
         assert ingest._pubmed_answers() is up
+
+    def only_search_works(url, **k):
+        if "efetch" in url:
+            raise ingest.PubMedUnreachable("500")
+        return b""
+    monkeypatch.setattr(ingest, "_get", only_search_works)
+    assert not ingest._pubmed_answers(), "abstracts cannot be fetched, so every pair would fail"
 
 
 def test_only_an_outage_counts_as_unreachable(monkeypatch):

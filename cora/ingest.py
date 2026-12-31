@@ -48,9 +48,11 @@ def _get(url: str, retries: int = 4, timeout: int = 60) -> bytes:
 
 
 def _pubmed_answers() -> bool:
-    """One tiny search, with the usual retries. Being refused still means it is up."""
+    """One tiny search and one paper, with the usual retries. Either service can be down alone.
+    Being refused still means it is up."""
     try:
         _get(f"{config.EUTILS_BASE}/esearch.fcgi?" + _params({"term": "aging", "retmax": "1"}))
+        efetch_xml(["1"])
         return True
     except PubMedUnreachable:
         return False
@@ -433,6 +435,14 @@ def changed_terms(conn, pairs: list[tuple[str, str]]) -> list[tuple[str, str]]:
     return [(tk, sk) for tk, sk in pairs if terms_changed(conn, config.SPECIES[sk], registry[tk])]
 
 
+def up_to_date_pairs(conn) -> set[tuple[str, str]]:
+    """Pairs fetched with the search terms they have now. Everything else is for `cora setup`."""
+    registry = topics.all_topics(conn)
+    have = db.ingested_pairs(conn)
+    known = [p for p in have if p[0] in registry and p[1] in config.SPECIES]
+    return have - set(changed_terms(conn, known))
+
+
 def ingest_all(
     conn,
     species_keys: list[str] | None = None,
@@ -456,7 +466,7 @@ def ingest_all(
     failed: list[str] = []
     manifest = load_manifest() or _empty_manifest()
     manifest.setdefault("pairs", {})
-    down, in_a_row = False, 0
+    down = False
     for tk, sk in pairs:
         if down:
             # Trying every remaining pair against a dead connection, each with its own
@@ -469,14 +479,11 @@ def ingest_all(
                                sample=config.CONTROL_SAMPLE if sp.control else None)
         except Exception as e:  # network, NCBI outage: the other pairs may still work
             conn.rollback()
-            # One search timing out is not an outage, so ask before giving up on the rest. Three
-            # in a row is one, whatever a tiny search says: fetching abstracts may be what is down.
-            in_a_row = in_a_row + 1 if isinstance(e, PubMedUnreachable) else 0
-            down = in_a_row >= 3 or (in_a_row > 0 and not _pubmed_answers())
+            # A large search timing out is not an outage, so ask before giving up on the rest.
+            down = isinstance(e, PubMedUnreachable) and not _pubmed_answers()
             failed.append(f"{pair_id(tk, sk)} ({e})")
             log(f"[{pair_id(tk, sk)}] failed: {e}")
             continue
-        in_a_row = 0
         results.append(r)
         manifest["pairs"][pair_id(tk, sk)] = {
             "topic": tk, "species": sk, "query": r["query"], "date": r["date"], "updated": r["date"],
@@ -540,20 +547,23 @@ def update_species(
     topic = topic or topics.BUILTIN[topics.DEFAULT_TOPIC]
     term = build_query(species, topic)
     tag = _snapshot_tag(topic.key, species.key)
-    current = (search_fn or esearch)(term)
     old = known_pmids(conn, species.key, manifest, topic.key)
+    if terms_changed(conn, species, topic):
+        # Adding papers found with the new terms to a set collected with the old ones would mix
+        # two searches, and editing the terms back would hide it. A full fetch replaces the set.
+        log(f"[{tag}] skipped: its search terms changed since it was last fetched in full")
+        recorded = conn.execute("SELECT query FROM ingest_state WHERE topic_key = ? AND species_key = ?",
+                                (topic.key, species.key)).fetchone()["query"]
+        return {"topic": topic.key, "species": species.key, "query": recorded, "pmids": sorted(old),
+                "new": [], "gone": [], "stored": 0, "docs": [], "date": db.today()}
+    current = (search_fn or esearch)(term)
     new = [p for p in current if p not in old]
     gone = sorted(old - set(current))
     docs = (fetch_fn or fetch_docs)(new, tag, log=log) if new else []
-    # A re-check only adds. If the search terms changed since the last full fetch, recording
-    # the new ones here would tell `cora ingest` the old papers had already been released.
-    stale_terms = terms_changed(conn, species, topic)
     for d in docs:
         db.upsert_doc(conn, d, species.key, topic_key=topic.key)
     conn.commit()
-    if stale_terms:
-        log(f"[{tag}] its search terms changed since it was last fetched in full")
-    elif new:
+    if new:
         db.record_ingest(conn, topic.key, species.key, term, len(current), len(docs), accumulate=True)
     log(f"[{tag}] {len(current)} PMIDs now; {len(new)} new, {len(gone)} no longer returned; stored {len(docs)}")
     return {
