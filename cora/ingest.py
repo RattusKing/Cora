@@ -74,8 +74,11 @@ def _esearch_once(term: str, retmax: int, lo: int | None = None,
         res = json.loads(raw).get("esearchresult", {})
     except json.JSONDecodeError as e:
         # PubMed returns its errors as JSON with a raw newline inside the string, which
-        # does not parse. Letting that propagate would abort a whole `cora ingest` run
-        # on one bad window, so it is reported as an empty window instead.
+        # does not parse. This RAISES rather than treating the window as empty: a silently
+        # empty window would drop that slice of years from the sample universe and
+        # reintroduce a date bias, which is the whole thing this code exists to avoid.
+        # `ingest_all` saves the manifest after each pair, so a failure here does not lose
+        # the pairs that already succeeded.
         raise RuntimeError(f"PubMed returned a malformed response for this query: {e}") from e
     if res.get("ERROR"):
         raise RuntimeError(f"PubMed rejected the query: {str(res['ERROR'])[:200]}")
@@ -309,6 +312,26 @@ def ingest_species(
                  else f"all {sampled_from} matching")
         log(f"[{tag}] sampling {sample} at random from {scope} PMIDs (seed {seed})")
     log(f"[{tag}] {len(pmids)} PMIDs for: {term}")
+    if sample is not None:
+        # Re-sampling REPLACES the previous sample. `recheck` sends the user here precisely
+        # to stop a comparator corpus growing without bound, but an upsert-only ingest left
+        # both draws in place: the seeded sample indexes into the id list, so a universe
+        # that gained a single PMID yields a nearly disjoint 400 and the comparator side
+        # quietly doubles, moving every rate in the published table.
+        keep = set(pmids)
+        gone = [r["pmid"] for r in conn.execute(
+            "SELECT pmid FROM doc_species WHERE species_key = ?", (species.key,)).fetchall()
+            if r["pmid"] not in keep]
+        if gone:
+            marks = ",".join("?" * len(gone))
+            conn.execute(f"DELETE FROM doc_species WHERE species_key = ? AND pmid IN ({marks})",
+                         [species.key] + gone)
+            for table in ("findings", "doc_topic", "fulltext_section", "fulltext", "docs"):
+                conn.execute(
+                    f"DELETE FROM {table} WHERE pmid IN ({marks}) "
+                    "AND pmid NOT IN (SELECT pmid FROM doc_species)", gone)
+            conn.commit()
+            log(f"[{tag}] replaced the previous sample: {len(gone)} papers dropped")
     docs = (fetch_fn or fetch_docs)(pmids, tag, log=log) if pmids else []
     for d in docs:
         db.upsert_doc(conn, d, species.key, topic_key=topic.key)
@@ -361,6 +384,10 @@ def ingest_all(
             "matching_total": r.get("matching_total", 0),
             "unreachable": r.get("unreachable", 0),
         }
+        # Saved per pair: a comparator species now costs dozens of windowed requests, and
+        # one failure part-way through used to lose the manifest for every pair that had
+        # already succeeded.
+        save_manifest(manifest)
     stored = sum(r["stored"] for r in results)
     manifest.setdefault("runs", []).append(
         {"date": db.today(), "kind": "ingest", "pairs": [pair_id(t, s) for t, s in pairs], "stored": stored}

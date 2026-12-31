@@ -330,7 +330,10 @@ def create_app(db_path: str | None = None, recheck_runner=None) -> FastAPI:
         # Topic-scoped deliberately: that is the only branch that limits findings to the
         # panel, and without it this endpoint serves comparator findings - with their
         # verbatim quotes - to a caller that may put them on a card.
-        rows = graph.mechanism_detail(c, mechanism, topic_keys=db.enabled_topics(c) or None)
+        # `topics.resolve`, not `enabled_topics() or None`: the setting is absent on a
+        # database built by `setup.run(conn)` with no topics, and None selects the one
+        # branch with no panel filter - which serves comparator findings with their quotes.
+        rows = graph.mechanism_detail(c, mechanism, topic_keys=topics.resolve(None, c))
         c.close()
         if not rows:
             raise HTTPException(status_code=404, detail=f"no findings for {mechanism}")

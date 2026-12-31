@@ -215,8 +215,8 @@ def render_tight(card: Card, docs_by_pmid: dict[str, dict]) -> str:
                 continue
             lines.append(
                 f"  vs ctl  {'at least ' if e['bound'] else ''}{e['enrichment']:g}x "
-                f"{ {'over': 'more', 'under': 'LESS'}.get(e['direction'], 'as') } "
-                f"common than in {names} ({e['panel_rate']}% vs {e['control_rate']}% of papers, "
+                f"{ {'over': 'more common than', 'under': 'LESS common than'}.get(e['direction'], 'as common as') } "
+                f"in {names} ({e['panel_rate']}% vs {e['control_rate']}% of papers, "
                 f"q={e['q']:.3f}){sig}{only}"
             )
         elif cv.get("enrichment_unavailable"):

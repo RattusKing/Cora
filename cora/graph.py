@@ -696,20 +696,32 @@ def converge(
     # what mouse aging research is about, and nobody has looked for it in a long-lived
     # animal" - and on the aging corpus it is the kind of gap worth seeing.
     seen = {r["mechanism"] for r in rows}
+    # Built from a real row where there is one, so the two shapes cannot drift apart.
+    template = {k: ([] if isinstance(v, list) else {} if isinstance(v, dict)
+                    else 0 if isinstance(v, int) and not isinstance(v, bool) else None)
+                for k, v in (rows[0].items() if rows else {}.items())}
+    template.update({
+        "species": {}, "supporting_species": [], "n_species": 0, "lineages": [],
+        "n_lineages": 0, "panel_lineages": len({_lineage(sp, rank) for sp in panel}),
+        "panel_species": len(panel),
+        "lineage_proxy": f"taxonomic {rank} (coarse; no species tree yet)",
+        "n_primary_findings": 0, "n_negative": 0, "n_review_mentions": 0,
+        "direction_consistency": None, "p_perm": None, "topics": tks,
+        "docs_per_species": {}, "best": {}, "panel_absent": False,
+    })
     for mech, e in sorted(enr["rows"].items()):
         if mech in seen or not e["control_papers_with"] or e["panel_papers_with"]:
             continue
-        rows.append({
+        # Shaped exactly like every other row - same keys, same types - so a consumer
+        # iterating them cannot hit a KeyError, and `render_convergence` cannot print a
+        # bare "class" where it expects the explanatory lineage string.
+        blank = dict(template)
+        blank.update({
             "mechanism": mech, "label": MECHANISMS[mech]["label"],
-            "species": [], "supporting_species": [], "n_species": 0,
-            "lineages": [], "n_lineages": 0, "panel_lineages": len({_lineage(sp, rank) for sp in panel}),
-            "panel_species": len(panel), "lineage_proxy": rank,
-            "n_primary_findings": 0, "n_negative": 0, "n_review_mentions": 0,
-            "direction_consistency": None, "p_perm": None, "topics": tks,
-            "docs_per_species": {}, "best": {},
             "enrichment": e, "enrichment_unavailable": enr.get("unavailable"),
             "panel_absent": True,
         })
+        rows.append(blank)
     rows.sort(key=lambda r: (-r["n_lineages"], r["p_perm"] if r["p_perm"] is not None else 1.0, -r["n_primary_findings"]))
     return rows
 

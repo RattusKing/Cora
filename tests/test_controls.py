@@ -572,16 +572,30 @@ def test_a_weak_single_species_result_carries_both_warnings(fresh):
 
 def test_two_identical_rates_are_not_called_depletion(fresh):
     """`direction == "equal"` fell through to the depletion branch, so a card read
-    "1x LESS common than in house mouse (2.0% vs 2.0% of papers)"."""
+    "1x LESS common than in house mouse (2.0% vs 2.0% of papers)". Asserting on the source
+    text missed the follow-on bug, where the fix then rendered "1x as common THAN in house
+    mouse" - so this renders a real card and reads the line.
+    """
+    from cora import connect, ledger
+    from cora.card import render_tight
+
     _seed(fresh, panel_hits=1, control_hits=2)  # 1/50 vs 2/100: the same rate
     row = graph.enrichment(fresh, ["aging"])["rows"]["dna_repair"]
     assert row["direction"] == "equal" and row["enrichment"] == 1.0
 
-    from cora.card import render_tight
-    import cora.card as card_mod
-    rendered = card_mod.__dict__  # the wording lives in the renderer, checked directly
-    assert "'under': 'LESS'" in pathlib.Path("cora/card.py").read_text(), \
-        "the equal case is back on the depletion branch"
+    fresh.execute("UPDATE docs SET abstract = ? WHERE pmid = 'p0'",
+                  ("Enhanced DNA repair capacity was observed in this species. " * 3,))
+    fresh.commit()
+    out = connect.submit_card(
+        fresh, query="dna repair", pattern="DNA repair recurs across the panel",
+        evidence=[{"pmid": "p0", "quote": "Enhanced DNA repair capacity was observed in this species."}],
+        objection="Could reflect what is studied rather than what is true.",
+        desk_check="Check the assay and the comparison group.",
+    )
+    card = ledger.get(fresh, out["id"])
+    line = next(l for l in render_tight(card, {}).splitlines() if "vs ctl" in l)
+    assert "LESS" not in line, line
+    assert "as common as in" in line and "common than" not in line, line
 
 
 def test_the_fetch_hint_names_a_topic_that_actually_has_that_species(fresh):
@@ -595,3 +609,77 @@ def test_the_fetch_hint_names_a_topic_that_actually_has_that_species(fresh):
     for species, topic in owner.items():
         assert species in topics.BUILTIN[topic].all_species, \
             f"the hint would print a no-op for {species}"
+
+
+# --- what a third review pass found ---------------------------------------------------
+
+def test_a_comparative_paper_does_not_count_as_two_species_on_a_card(fresh):
+    """`docs_by_pmid` deliberately keeps a naked-mole-rat/mouse comparison, and the gate,
+    the evidence band, `species_scope`, the dedupe key and `generate` all read the paper's
+    species list. With the comparator in it, a card citing that one paper rendered
+    "1 paper · 2 species" - a comparator counted as panel support, which `converge`
+    forbids and the gate did not."""
+    from cora import connect, ledger
+
+    _seed(fresh, panel_hits=5, control_hits=5)
+    text = "Enhanced DNA repair capacity was observed relative to the mouse. " * 3
+    for sp in ("naked_mole_rat", "mouse"):
+        db.upsert_doc(fresh, {"pmid": "both1", "title": "t", "abstract": text, "journal": "J",
+                              "pub_year": 2020, "pub_types": [], "mesh": [], "doi": "",
+                              "entrez_date": "", "flags": [], "retrieved_at": "",
+                              "snapshot_file": ""}, sp, "aging")
+    fresh.commit()
+
+    doc = db.docs_by_pmid(fresh, ["both1"], fulltext=False)["both1"]
+    assert doc["species"] == ["naked_mole_rat"], "a comparator is in the paper's species"
+    assert doc["comparator_species"] == ["mouse"], "the comparator link was discarded"
+
+    out = connect.submit_card(
+        fresh, query="dna repair", pattern="DNA repair recurs across the panel",
+        evidence=[{"pmid": "both1", "quote": "Enhanced DNA repair capacity was observed relative to the mouse."}],
+        objection="Could reflect what is studied.", desk_check="Check the assay.",
+    )
+    card = ledger.get(fresh, out["id"])
+    assert "mouse" not in (card.species_scope or []), "a comparator reached species_scope"
+    assert "2 species" not in (card.evidence_band or ""), card.evidence_band
+
+
+def test_the_mechanism_endpoint_is_scoped_even_with_no_topic_set(fresh):
+    """`enabled_topics` returns [] on a database where the setting was never written - a
+    DB built by `setup.run(conn)` with no topics - and `or None` turned that into the one
+    branch with no panel filter."""
+    from cora import topics as topics_mod
+
+    _seed(fresh, panel_hits=5, control_hits=5)
+    assert db.enabled_topics(fresh) == [], "the fixture no longer covers the bug"
+    rows = graph.mechanism_detail(fresh, "dna_repair",
+                                  topic_keys=topics_mod.resolve(None, fresh))
+    assert rows and not any(r["species_key"] == "mouse" for r in rows)
+
+
+def test_re_sampling_a_comparator_replaces_the_previous_sample(monkeypatch, fresh):
+    """`recheck` sends the user to `cora ingest` precisely to stop a comparator corpus
+    growing without bound, but an upsert-only ingest left both draws in place: the seeded
+    sample indexes into the id list, so a universe that gained one PMID gives a nearly
+    disjoint 400 and the comparator side quietly doubles."""
+    from cora import ingest
+
+    universe = [str(700000 + i) for i in range(900)]
+
+    def run(extra: int):
+        ids = universe + [str(800000 + i) for i in range(extra)]
+        monkeypatch.setattr(ingest, "esearch_all",
+                            lambda term, log=None: (list(ids), len(ids), 0))
+        monkeypatch.setattr(ingest, "fetch_docs", lambda pmids, tag, log=None: [
+            {"pmid": p, "title": "t", "abstract": "a" * 80, "journal": "J", "pub_year": 2020,
+             "pub_types": [], "mesh": [], "doi": "", "entrez_date": "", "flags": [],
+             "retrieved_at": "", "snapshot_file": ""} for p in pmids])
+        return ingest.ingest_species(fresh, config.SPECIES["mouse"], topics.BUILTIN["aging"],
+                                     sample=200, log=lambda *a: None)
+
+    run(0)
+    first = db.count_control_docs(fresh)
+    assert first == 200
+    run(1)  # the universe gained one paper, so the seeded draw moves
+    assert db.count_control_docs(fresh) == 200, \
+        f"the comparator corpus grew to {db.count_control_docs(fresh)} instead of being replaced"
