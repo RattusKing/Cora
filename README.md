@@ -430,6 +430,9 @@ myocardium", a heart condition that made up 134 of the 194 pig papers in the hib
 topic. Those are now excluded. Hibernation is still the weakest of the five comparisons,
 because few people write about hibernation in animals that do not hibernate: only 28 pig
 papers remain, and the report says to read that topic's ratios as a lead, not a result.
+On a clean run it reports neuroprotection as strongly depleted in hibernators (0.18×, q 0.000).
+That is not biology: 37 of the 42 comparator papers behind it are about injuries such as stroke,
+or about a hibernation-like state induced to treat them.
 
 What this still cannot settle: the comparator corpus is a sample of 400 per species, so a
 rate near 0.5% rests on a handful of papers and the report marks those ratios as coarse;

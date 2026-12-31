@@ -201,7 +201,9 @@ BUILTIN: dict[str, Topic] = {
         control_note="The weakest of the built-in comparisons. Few people write about "
                      "hibernation in animals that do not hibernate, so the comparator papers "
                      "are few and many discuss hibernators or drug-induced states: read these "
-                     "ratios as a lead, not a result. The house mouse is "
+                     "ratios as a lead, not a result. Its depletions are not biology: the rat, "
+                     "pig and dog papers are often about brain or heart injury, which is why "
+                     "neuroprotection looks rarer in real hibernators. The house mouse is "
                      "deliberately NOT a control here: it enters daily torpor, so it is not a "
                      "clean negative for this trait.",
         mechanisms=(

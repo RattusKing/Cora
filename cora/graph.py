@@ -967,7 +967,7 @@ def _enrichment_table(es: list[dict], width: int = 96) -> str:
     out = [
         f"enrichment: {es[0]['panel_papers']} panel papers vs {es[0]['control_papers']} "
         f"comparator papers ({', '.join(es[0]['control_names'])})",
-        f"{'mechanism':<22}{'panel%':>8}{'ctl%':>7}{'enrich':>9}{'q':>8}{'species':>9}{'lin':>5}",
+        f"{'mechanism':<26}{'panel%':>8}{'ctl%':>7}{'enrich':>9}{'q':>8}{'species':>9}{'lin':>5}",
     ]
     ranked = sorted((e for e in es if e["enrichment"] is not None), key=lambda e: -e["enrichment"])
     absent = [e["mechanism"] for e in es if e["direction"] == "absent"]
@@ -986,7 +986,7 @@ def _enrichment_table(es: list[dict], width: int = 96) -> str:
             shown = f"~{e['enrichment']:.1f}x"
         else:
             shown = f"{e['enrichment']:.2f}x"
-        return (f"{e['mechanism']:<22}{e['panel_rate']:>8.1f}{e['control_rate']:>7.1f}"
+        return (f"{e['mechanism']:<26}{e['panel_rate']:>8.1f}{e['control_rate']:>7.1f}"
                 f"{shown:>9}{e['q']:>8.3f}{e['n_species']:>7}/{e['panel_species']:<2}"
                 f"{e['n_lineages']:>4}{flag}")
 
