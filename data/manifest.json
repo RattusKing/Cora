@@ -888,6 +888,16 @@
    ],
    "stored": 1148,
    "note": "comparators re-sampled from the complete date-partitioned universe"
+  },
+  {
+   "date": "2026-12-31",
+   "kind": "recheck",
+   "topics": [
+    "aging"
+   ],
+   "new": 0,
+   "gone": 0,
+   "cards_touched": 2
   }
  ],
  "pairs": {

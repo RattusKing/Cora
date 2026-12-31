@@ -163,6 +163,16 @@ def search(conn, query: str, topic_keys: list[str] | None = None,
     unknown = [s for s in panel if s not in config.SPECIES]
     if unknown:
         raise ConnectorError(f"unknown species: {', '.join(unknown)}")
+    # Comparator keys are IN `config.SPECIES`, so they passed this guard and then matched
+    # nothing, because retrieval strips them: the caller saw "0 results" on a corpus of
+    # 1,144 mouse papers, or advice to run `cora setup`, which cannot help.
+    asked_controls = [s for s in panel if s in config.CONTROL_SPECIES]
+    if asked_controls:
+        raise ConnectorError(
+            f"{', '.join(asked_controls)} {'is a comparator' if len(asked_controls) == 1 else 'are comparators'}"
+            " - counted against the panel, never quoted as evidence, so there is nothing"
+            " to retrieve. Use `convergence` to see what the comparison says."
+        )
     index = build_index(conn, panel, tks)
     hits = index.search(query, k=max(1, min(k, 25)), species_keys=panel)
     # The index does not carry sections, so ask the database directly rather than read a
@@ -331,6 +341,16 @@ def search_passages(conn, query: str, topic_keys: list[str] | None = None,
     unknown = [s for s in panel if s not in config.SPECIES]
     if unknown:
         raise ConnectorError(f"unknown species: {', '.join(unknown)}")
+    # Comparator keys are IN `config.SPECIES`, so they passed this guard and then matched
+    # nothing, because retrieval strips them: the caller saw "0 results" on a corpus of
+    # 1,144 mouse papers, or advice to run `cora setup`, which cannot help.
+    asked_controls = [s for s in panel if s in config.CONTROL_SPECIES]
+    if asked_controls:
+        raise ConnectorError(
+            f"{', '.join(asked_controls)} {'is a comparator' if len(asked_controls) == 1 else 'are comparators'}"
+            " - counted against the panel, never quoted as evidence, so there is nothing"
+            " to retrieve. Use `convergence` to see what the comparison says."
+        )
     index = retrieve.build_passage_index(conn, topic_keys=tks, species_keys=panel)
     hits = index.search(query, k=max(1, min(k, 25)), kinds=[kind] if kind else None,
                         species_keys=panel)

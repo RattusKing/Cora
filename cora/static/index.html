@@ -207,7 +207,8 @@ function renderCard(row) {
     <div class="meta" style="margin-top:6px"><span class="band">${esc(c.evidence_band.label)}</span>
       <span class="band">gate ${c.gate.n_passed}/${c.gate.n_items}</span>
       ${c.flags.map(f=>`<span class="band flag">${esc(f)}</span>`).join('')}</div>
-    ${(c.convergence||[]).slice(0,2).map(cv => `<div class="meta"><b>conv:</b> ${esc(cv.label)}: ${cv.n_species} species · ${cv.n_lineages} lineages (${esc(cv.lineages.join(', '))})${cv.enrichment ? (cv.enrichment.enrichment == null
+    ${(c.convergence||[]).slice(0,2).map(cv => `<div class="meta"><b>conv:</b> ${esc(cv.label)}: ${cv.n_species} species · ${cv.n_lineages} lineages (${esc(cv.lineages.join(', '))})${(!('enrichment' in cv)) ? (cv.p_perm != null ? ` · p_perm ${Number(cv.p_perm).toFixed(2)} (breadth only; this card predates the comparator panels)` : '')
+      : cv.enrichment ? (cv.enrichment.enrichment == null
         ? ` · not mentioned in ${esc((cv.enrichment.control_names||[]).join(', '))} either`
         : ` · ${cv.enrichment.bound ? 'at least ' : ''}${cv.enrichment.imprecise ? '~' : ''}${cv.enrichment.enrichment}x ${cv.enrichment.direction === 'over' ? 'more common than' : (cv.enrichment.direction === 'under' ? 'LESS common than' : 'as common as')} in ${esc((cv.enrichment.control_names||[]).join(', '))} (${cv.enrichment.panel_rate}% vs ${cv.enrichment.control_rate}%, q=${Number(cv.enrichment.q).toFixed(3)})${cv.enrichment.q >= 0.05 ? ', not significant' : ''}`)
       : (cv.enrichment_unavailable ? ' · not compared: ' + esc(cv.enrichment_unavailable) : '')}${cv.n_negative ? ' · ' + cv.n_negative + ' negative' : ''}</div>`).join('')}

@@ -449,9 +449,25 @@ def enrichment(
     """
     from . import topics as topics_mod
 
-    panel = set(topics_mod.species_for(topic_keys, conn))
-    ctl = set(topics_mod.controls_for(topic_keys, conn))
-    vocab = list(topics_mod.mechanisms_for(topic_keys, conn))
+    tks = topics_mod.resolve(topic_keys, conn)
+    if len(tks) > 1:
+        # Never pooled. Each topic has its own panel, comparators and query, so its
+        # panel:comparator ratio differs; pooling the denominators MANUFACTURES findings.
+        # A mechanism at 10/20 against 10/20 in hibernation reports 1.0x and q 1.0 alone,
+        # and 5.5x at q 0.0036 once an aging corpus with a different ratio is in scope.
+        per = {tk: enrichment(conn, [tk], extractor=extractor, min_tier=min_tier)
+               for tk in tks}
+        out = _not_compared(
+            "not pooled across topics: each topic has its own panel, comparators and "
+            "PubMed query, so pooling their denominators biases every ratio. The "
+            "per-topic tables are below; run one topic at a time for a single number."
+        )
+        out["by_topic"] = per
+        return out
+
+    panel = set(topics_mod.species_for(tks, conn))
+    ctl = set(topics_mod.controls_for(tks, conn))
+    vocab = list(topics_mod.mechanisms_for(tks, conn))
     # One instrument on both sides. If the panel were read by the model extractor and the
     # comparators by the lexicon, every mechanism the model catches and the lexicon misses
     # would show up as enrichment - an artefact of the instrument, reported as biology.
@@ -468,11 +484,11 @@ def enrichment(
     # comparison) is a PANEL paper: it is about the animal with the trait, and counting
     # it as background would subtract the comparative literature from the signal.
     sides: dict[str, set[str]] = {"panel": set(), "control": set()}
-    marks = ",".join("?" * len(topic_keys))
+    marks = ",".join("?" * len(tks))
     for r in conn.execute(
         f"""SELECT ds.pmid, ds.species_key FROM doc_species ds
             WHERE ds.pmid IN (SELECT pmid FROM doc_topic WHERE topic_key IN ({marks}))""",
-        list(topic_keys),
+        list(tks),
     ):
         if r["species_key"] in panel:
             sides["panel"].add(r["pmid"])
@@ -485,13 +501,13 @@ def enrichment(
     if not n_ctl:
         return _not_compared(
             f"no comparator papers are stored yet - run `cora ingest --topic "
-            f"{topic_keys[0]} --species {sorted(ctl)[0]}` (and the other comparators)"
+            f"{tks[0]} --species {sorted(ctl)[0]}` (and the other comparators)"
         )
 
     min_rank = TIER_RANK[min_tier]
     hits: dict[str, dict[str, set[str]]] = {m: {"panel": set(), "control": set()} for m in vocab}
     ctl_species: dict[str, set[str]] = defaultdict(set)
-    for f in _load_findings(conn, extractor, topic_keys):
+    for f in _load_findings(conn, extractor, tks):
         m = f["mechanism"]
         if m not in hits or f["tier"] == "tested_negative":
             continue
@@ -563,7 +579,7 @@ def enrichment(
         }
     q = stats.benjamini_hochberg(raw)
     notes = [t.control_note for t in
-             (topics_mod.all_topics(conn)[k] for k in topic_keys) if t.control_note]
+             (topics_mod.all_topics(conn)[k] for k in tks) if t.control_note]
     for m, row in rows.items():
         row["q"] = q[m]
         row["control_notes"] = notes
@@ -584,7 +600,7 @@ def enrichment(
         "controls": sorted(ctl),
         "control_reasons": {k: config.SPECIES[k].control_reason for k in sorted(ctl) if k in config.SPECIES},
         "control_notes": [t.control_note for t in
-                          (topics_mod.all_topics(conn)[k] for k in topic_keys) if t.control_note],
+                          (topics_mod.all_topics(conn)[k] for k in tks) if t.control_note],
         "tests": len(vocab),
         "unit": "papers mentioning the mechanism, counted once per paper",
     }
@@ -728,7 +744,9 @@ def converge(
         "docs_per_species": {}, "best": {}, "panel_absent": False,
     })
     for mech, e in sorted(enr["rows"].items()):
-        if mech in seen or not e["control_papers_with"] or e["panel_papers_with"]:
+        # Either a pure depletion (comparators only) or absent from both sides; both are
+        # real information and neither has a panel finding to emit a row from.
+        if mech in seen or e["panel_papers_with"]:
             continue
         # Shaped exactly like every other row - same keys, same types - so a consumer
         # iterating them cannot hit a KeyError, and `render_convergence` cannot print a
@@ -789,6 +807,25 @@ def card_convergence(conn, pattern: str, rows: list[dict] | None = None, topic_k
             # statistical qualification at all, which is weaker than what it replaced.
             out.append({k: r[k] for k in ("mechanism", "label", "supporting_species", "n_species", "lineages", "n_lineages", "n_primary_findings", "n_negative", "n_review_mentions", "direction_consistency", "p_perm", "lineage_proxy", "topics", "panel_lineages", "enrichment", "enrichment_unavailable", "panel_species")})
     return out
+
+
+def render_enrichment_by_topic(conn, topic_keys: list[str], min_tier: str = "mention") -> str:
+    """One table per topic, because a pooled table across topics is not a valid number.
+
+    `converge` can span topics; `enrichment` cannot pool them. So a multi-topic run shows
+    each topic's comparison in turn rather than one figure the denominators do not support.
+    """
+    enr = enrichment(conn, topic_keys, min_tier=min_tier)
+    per = enr.get("by_topic")
+    if not per:
+        return ""
+    out = [enr["unavailable"], ""]
+    for tk, one in per.items():
+        rows = converge(conn, topic_keys=[tk], min_tier=min_tier)
+        out.append(f"--- {tk} ---")
+        out.append(render_enrichment(rows) or f"  {one.get('unavailable', 'no comparison')}")
+        out.append("")
+    return "\n".join(out).rstrip()
 
 
 def render_enrichment(rows: list[dict], width: int = 96) -> str:

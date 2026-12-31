@@ -848,3 +848,56 @@ def test_a_card_stored_before_comparators_keeps_its_only_statistic(fresh):
     card.convergence = [{**cv, "p_perm": 0.42} for cv in old]
     line = next((l for l in render_tight(card, {}).splitlines() if "conv p" in l), "")
     assert "p_perm 0.42" in line and "predates" in line, render_tight(card, {})
+
+
+# --- what a sixth review pass found ---------------------------------------------------
+
+def test_enrichment_is_never_pooled_across_topics(fresh):
+    """Each topic has its own panel, comparators and PubMed query, so its panel:comparator
+    ratio differs; pooling the denominators manufactures findings. Demonstrated by review:
+    a mechanism at 10/20 against 10/20 reports 1.0x and q 1.0 on its own topic, and 5.5x
+    at q 0.0036 once a corpus with a different ratio is also in scope - the very class of
+    artifact this statistic exists to remove."""
+    _seed(fresh, panel_hits=10, control_hits=10, n_panel=20, n_ctl=20)
+    alone = graph.enrichment(fresh, ["aging"])["rows"]["dna_repair"]
+    assert alone["enrichment"] == 1.0 and alone["q"] == 1.0
+
+    both = graph.enrichment(fresh, ["aging", "hibernation"])
+    assert both["rows"] == {}, "a pooled number was reported across topics"
+    assert "not pooled across topics" in both["unavailable"]
+    assert set(both["by_topic"]) == {"aging", "hibernation"}
+    assert both["by_topic"]["aging"]["rows"]["dna_repair"]["enrichment"] == 1.0, \
+        "the per-topic number must be unchanged by another topic being in scope"
+
+
+def test_a_multi_topic_run_still_shows_each_topics_comparison(fresh):
+    _seed(fresh, panel_hits=10, control_hits=2, n_panel=20, n_ctl=20)
+    text = graph.render_enrichment_by_topic(fresh, ["aging", "hibernation"])
+    assert "--- aging ---" in text and "--- hibernation ---" in text
+    assert "not pooled across topics" in text
+
+
+def test_asking_retrieval_for_a_comparator_explains_itself(fresh):
+    """Comparator keys are in `config.SPECIES`, so they passed the existence guard and
+    then matched nothing: "0 results" on a corpus of 1,144 mouse papers, or advice to run
+    `cora setup`, which cannot help."""
+    from cora import connect
+
+    _seed(fresh, panel_hits=5, control_hits=5)
+    for call in (lambda: connect.search(fresh, "dna repair", species_keys=["mouse"]),
+                 lambda: connect.search_passages(fresh, "dna repair", species_keys=["mouse"])):
+        with pytest.raises(connect.ConnectorError, match="comparator"):
+            call()
+    # But ingest must still accept one: it is how a comparator is re-sampled.
+    assert "mouse" in config.SPECIES
+
+
+def test_a_mechanism_absent_from_both_sides_reaches_the_report(fresh):
+    """The synthetic-row filter required a comparator finding, so a mechanism mentioned
+    nowhere vanished and `render_enrichment`'s "not mentioned on either side" branch was
+    unreachable - contradicting `enrichment`'s documented contract."""
+    _seed(fresh, panel_hits=10, control_hits=5)
+    rows = graph.converge(fresh, topic_keys=["aging"])
+    text = graph.render_enrichment(rows)
+    assert "not mentioned on either side" in text
+    assert "telomere" in text

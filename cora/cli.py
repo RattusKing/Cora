@@ -85,6 +85,10 @@ def cmd_init(args):
 
 
 def _validate_species(keys):
+    # Comparators are accepted here. `cora ingest --topic aging --species mouse` is the
+    # command `recheck` tells the user to run to re-sample one, and `cora setup` and
+    # `graph build` both need them: only RETRIEVAL has nothing to return for a comparator,
+    # and that is rejected in `connect`, where it happens.
     for k in keys:
         if k not in config.SPECIES:
             sys.exit(f"unknown species key {k!r}; known: {', '.join(config.SPECIES)}")
@@ -234,6 +238,12 @@ def cmd_recheck(args):
     keys = args.species
     if keys:
         _validate_species(keys)
+    asked_ctl = [k for k in (keys or ()) if k in config.CONTROL_SPECIES]
+    if asked_ctl:
+        # A re-check never tops up a comparator sample - that would reintroduce the
+        # recency bias the seeded sampling exists to remove - so naming one does nothing.
+        print(f"note: {', '.join(asked_ctl)} skipped - a re-check never tops up a comparator "
+              f"sample (re-draw it with `cora ingest --species {asked_ctl[0]}` instead)")
     report = recheck.run(conn, keys, k=args.k, log=print if args.verbose else _quiet, topic_keys=tks)
     cards = {r["card"].id: r["card"] for r in ledger.list_cards(conn, include_archived=False, limit=10000)}
     print(recheck.render_report(report, cards))
