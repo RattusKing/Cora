@@ -610,9 +610,10 @@ def enrichment(
     fetched = recorded | {(r["topic_key"], r["species_key"]) for r in conn.execute(
         "SELECT DISTINCT topic_key, species_key FROM doc_pair")}
     missing = sorted(sp for sp in ctl if (tks[0], sp) not in fetched)
-    # Editing a topic clears its record, so only a recorded query can be called out of date here.
-    stale = sorted(sk for _, sk in ingest.changed_terms(
-        conn, [p for p in topics_mod.pairs(tks, None, conn) if p in recorded]))
+    # Editing a topic clears its record. Once any pair has been fetched again, the ones still
+    # without a record hold papers from the old terms.
+    stale = (sorted(sk for _, sk in ingest.changed_terms(conn, topics_mod.pairs(tks, None, conn)))
+             if any(tk == tks[0] for tk, _ in recorded) else [])
     raw: dict[str, float] = {}
     rows: dict[str, dict] = {}
     for m in vocab:
@@ -676,6 +677,7 @@ def enrichment(
             "support_note": ("one species only" if len(panel_support[m]) == 1 else
                              "reviews only, no primary study" if a_ and not panel_support[m] else ""),
             "missing_controls": missing,
+            "not_compared": sorted(ctl - contributing),
             "stale_terms": stale,
             "narrowed_out": narrowed,
             "topic": tks[0],
@@ -1011,6 +1013,10 @@ def _enrichment_table(es: list[dict], width: int = 96) -> str:
     if es[0]["missing_controls"]:
         out.append(f"INCOMPLETE: no papers from {', '.join(es[0]['missing_controls'])}. Run `cora ingest "
                    f"--topic {es[0]['topic']} --species {' '.join(es[0]['missing_controls'])}`, then `cora graph build`")
+    others = [sp for sp in es[0]["not_compared"] if sp not in es[0]["missing_controls"]]
+    if others:
+        out.append(f"INCOMPLETE: {', '.join(others)} not in this comparison (fetched, but no papers "
+                   "were found, or none have been read yet)")
     if es[0]["stale_terms"]:
         out.append(f"MIXED SEARCHES: {', '.join(es[0]['stale_terms'])} fetched with older search terms. Run "
                    f"`cora ingest --topic {es[0]['topic']} --species {' '.join(es[0]['stale_terms'])}`, "

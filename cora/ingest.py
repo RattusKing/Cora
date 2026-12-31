@@ -30,7 +30,7 @@ FLAG_REF_TYPES = ("RetractionIn", "ErratumIn", "ExpressionOfConcernIn", "Retract
 
 
 class PubMedUnreachable(RuntimeError):
-    """The network or PubMed itself is down, so the next request will fail too."""
+    """No usable answer: the network, PubMed itself, or one search that keeps timing out."""
 
 
 def _get(url: str, retries: int = 4, timeout: int = 60) -> bytes:
@@ -45,6 +45,14 @@ def _get(url: str, retries: int = 4, timeout: int = 60) -> bytes:
     refused = isinstance(last, urllib.error.HTTPError) and last.code < 500 and last.code != 429
     raise (RuntimeError if refused else PubMedUnreachable)(
         f"E-utilities request failed after {retries} attempts: {last}")
+
+
+def _pubmed_answers() -> bool:
+    try:
+        _get(f"{config.EUTILS_BASE}/einfo.fcgi", retries=1, timeout=15)
+        return True
+    except Exception:
+        return False
 
 
 def _params(extra: dict) -> str:
@@ -101,8 +109,9 @@ def _esearch_once(term: str, retmax: int, lo: int | None = None,
         raise RuntimeError(f"PubMed gave no result count: {str(why or 'no reason given')[:200]}") from None
     ids = list(res.get("idlist") or [])
     expected = min(count, retmax, ESEARCH_CAP)
-    if (expected and not ids) or expected - len(ids) > max(20, expected // 200):
-        # Papers missing from this list are released as no longer matching.
+    if len(ids) < expected:
+        # Papers missing from this list are released as no longer matching, so there is no
+        # tolerance: PubMed listed every id it counted in 60 of 60 live searches.
         raise RuntimeError(f"PubMed reported {count} papers but listed only {len(ids)}; try again")
     return count, ids
 
@@ -435,11 +444,11 @@ def ingest_all(
     failed: list[str] = []
     manifest = load_manifest() or _empty_manifest()
     manifest.setdefault("pairs", {})
-    down = 0
+    down = False
     for tk, sk in pairs:
-        if down == 2:
-            # Each failure has already retried for a while. Trying every remaining pair
-            # against a dead connection would take hours to say the same thing.
+        if down:
+            # Trying every remaining pair against a dead connection, each with its own
+            # retries, would take hours to say the same thing.
             failed.append(f"{pair_id(tk, sk)} (not attempted)")
             continue
         sp = config.SPECIES[sk]
@@ -448,11 +457,11 @@ def ingest_all(
                                sample=config.CONTROL_SAMPLE if sp.control else None)
         except Exception as e:  # network, NCBI outage: the other pairs may still work
             conn.rollback()
-            down = down + 1 if isinstance(e, PubMedUnreachable) else 0
+            # One search timing out is not an outage, so ask before giving up on the rest.
+            down = isinstance(e, PubMedUnreachable) and not _pubmed_answers()
             failed.append(f"{pair_id(tk, sk)} ({e})")
             log(f"[{pair_id(tk, sk)}] failed: {e}")
             continue
-        down = 0
         results.append(r)
         manifest["pairs"][pair_id(tk, sk)] = {
             "topic": tk, "species": sk, "query": r["query"], "date": r["date"], "updated": r["date"],

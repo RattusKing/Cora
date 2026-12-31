@@ -1669,7 +1669,8 @@ def test_a_count_without_its_ids_is_an_error_not_an_empty_result(monkeypatch):
     from cora import ingest
 
     monkeypatch.setattr(config, "EUTILS_SLEEP", 0)
-    for ids in ("", ', "idlist": []', ', "idlist": ["1", "2"]'):
+    almost = ', "idlist": %s' % str([str(i) for i in range(299)]).replace("'", '"')
+    for ids in ("", ', "idlist": []', ', "idlist": ["1", "2"]', almost):
         reply = '{"esearchresult": {"count": "300"%s}}' % ids
         monkeypatch.setattr(ingest, "_get", lambda *a, **k: reply.encode())
         with pytest.raises(RuntimeError, match="300 papers but listed only"):
@@ -1682,7 +1683,29 @@ def test_stored_but_unread_comparators_are_not_called_missing(fresh):
     _seed(fresh, panel_hits=20, control_hits=5)  # mouse only, all read
     _paper(fresh, "r1", "rat"); _paper(fresh, "f1", "fruit_fly"); fresh.commit()
     text = graph.render_enrichment_by_topic(fresh, ["aging"])
-    assert "INCOMPLETE" not in text and "2 comparator papers stored but not read yet" in text
+    assert "no papers from" not in text and "2 comparator papers stored but not read yet" in text
+    assert "INCOMPLETE: fruit_fly, rat not in this comparison" in text
+    from cora.card import _enrichment_phrase
+    e = graph.enrichment(fresh, ["aging"])["rows"]["dna_repair"]
+    assert "incomplete: fruit_fly, rat not compared" in _enrichment_phrase(e)
+
+
+def test_a_comparator_whose_search_found_nothing_is_still_named(fresh):
+    _seed(fresh, panel_hits=20, control_hits=5)
+    for sp in ("rat", "fruit_fly"):
+        db.record_ingest(fresh, "aging", sp, "(migrated)", 0, 0)
+    text = graph.render_enrichment_by_topic(fresh, ["aging"])
+    assert "INCOMPLETE: fruit_fly, rat not in this comparison" in text and "no papers from" not in text
+
+
+def test_an_edited_topic_fetched_only_in_part_says_its_searches_are_mixed(fresh):
+    from cora import ingest
+
+    _seed(fresh, panel_hits=20, control_hits=5)
+    assert "MIXED SEARCHES" not in graph.render_enrichment_by_topic(fresh, ["aging"])
+    sp = config.SPECIES["naked_mole_rat"]
+    db.record_ingest(fresh, "aging", sp.key, ingest.build_query(sp, topics.BUILTIN["aging"]), 60, 60)
+    assert "MIXED SEARCHES: mouse" in graph.render_enrichment_by_topic(fresh, ["aging"])
 
 
 def test_a_paper_counted_in_the_rate_is_not_listed_as_left_out(fresh):
@@ -1731,7 +1754,10 @@ def test_an_outage_stops_the_fetch_but_one_bad_pair_does_not(monkeypatch, tmp_pa
 
     monkeypatch.setattr(config, "MANIFEST_PATH", tmp_path / "manifest.json")
     pairs = topics.pairs(["aging"], None, fresh, controls=False)[:5]
-    for error, tried in ((ingest.PubMedUnreachable("offline"), 2), (RuntimeError("bad query"), 5)):
+    for error, up, tried in ((ingest.PubMedUnreachable("offline"), False, 1),
+                             (ingest.PubMedUnreachable("this search timed out"), True, 5),
+                             (RuntimeError("bad query"), False, 5)):
+        monkeypatch.setattr(ingest, "_pubmed_answers", lambda: up)
         calls = []
 
         def search(term):
