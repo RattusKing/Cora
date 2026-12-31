@@ -398,8 +398,9 @@ Papers whose only word on a mechanism is that it had **no effect** are left out 
 and listed under the table (six comparator papers and two panel papers for oxidative stress,
 for example). A paper that reports both counts as a mention.
 
-A rate is the share of papers the extractor has **read**, so a database from before this
-feature needs `cora graph build` once, and the report says so instead of guessing.
+A rate is the share of papers the extractor has **read**. A database from before this feature
+needs `cora setup` once, which fetches the comparators and reads everything again; until then
+the report says there is nothing to compare against.
 
 ### A worked example of why the comparator sample matters
 
