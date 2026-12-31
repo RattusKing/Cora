@@ -340,6 +340,18 @@ def build(
     # comparator's findings are safe in this table because `converge` filters support to
     # the panel - a mouse paper can never become a species supporting a mechanism.
     docs = db.get_docs(conn, species_keys, tks, include_controls=True)
+    # Comparator papers are read by the LEXICON whatever extractor was asked for, because
+    # `enrichment` pins the lexicon on both sides and nothing else reads their findings.
+    # Sending them to a paid model was 1,148 extra calls against 669 useful ones on the
+    # aging corpus - about 2.7x the spend of a model build, for output that is discarded.
+    _lexicon = LexiconExtractor()
+    ctl_keys = set(config.CONTROL_SPECIES)
+    is_control = {d["pmid"] for d in docs if d["species"] and not (set(d["species"]) - ctl_keys)}
+    lexicon_for_controls = (extractor.name != LexiconExtractor.name) and bool(is_control)
+    if lexicon_for_controls:
+        log(f"  {len(is_control)} comparator papers read by the lexicon, not {extractor.name}: "
+            f"the rate comparison uses one instrument on both sides, so a model reading of "
+            f"them would be paid for and discarded")
     scope_vocab = topics_mod.mechanisms_for(tks, conn)
     # Rebuild exactly what this run can write: the in-scope papers, and within them only the
     # mechanisms of the topics in scope. Deleting every row for a paper would throw away the
@@ -369,7 +381,9 @@ def build(
         # a topic again produces findings only in its own vocabulary.
         doc_topics = [t for t in (doc.get("topics") or tks) if t in tks and t in registry]
         vocab = topics_mod.mechanisms_for(doc_topics or tks, conn)
-        for f in extractor.extract(doc, vocab):
+        reader = (_lexicon if lexicon_for_controls and doc["pmid"] in is_control
+                  else extractor)
+        for f in reader.extract(doc, vocab):
             if check_item(EvidenceItem(pmid=f.pmid, quote=f.quote), {doc["pmid"]: doc}) is not None:
                 dropped += 1
                 continue
@@ -550,6 +564,12 @@ def enrichment(
         elif not b_:
             ratio, bound = r_panel / (0.5 / n_ctl), "at least"
             direction = "over"
+        elif not a_:
+            # The mirror case, and the class of result the README leads with: absent from
+            # the panel entirely. A plain ratio gives exactly 0.0, and "0x LESS common"
+            # is a degenerate multiplier where the honest statement is an upper bound.
+            ratio, bound = (0.5 / n_panel) / r_ctl, "at most"
+            direction = "under"
         else:
             ratio, bound = r_panel / r_ctl, ""
             direction = "over" if r_panel > r_ctl else ("under" if r_panel < r_ctl else "equal")
@@ -583,7 +603,14 @@ def enrichment(
     for m, row in rows.items():
         row["q"] = q[m]
         row["control_notes"] = notes
-    if not any(r["control_papers_with"] for r in rows.values()):
+    # Distinguished by asking whether the comparator papers carry ANY finding at all, not
+    # whether they carry one from this topic's vocabulary. A narrow topic - which is what
+    # `cora topics --add` produces - can legitimately have comparators that never mention
+    # its one mechanism, and that is a real lower-bound enrichment, not a stale graph.
+    extracted = bool(conn.execute(
+        f"SELECT 1 FROM findings WHERE extractor = ? AND species_key IN "
+        f"({','.join('?' * len(ctl))}) LIMIT 1", [extractor] + sorted(ctl)).fetchone())
+    if not any(r["control_papers_with"] for r in rows.values()) and not extracted:
         # Every comparator rate zero is a pipeline failure, not a discovery: comparator
         # papers are stored but carry no findings, so the graph was built before they
         # arrived. Reporting 100x enrichment on eighteen mechanisms at once would be a
@@ -748,8 +775,7 @@ def converge(
     # `rows` empty, and a template built from {} omitted three keys while the comment
     # above promised every row has the same shape.
     template = {k: None for k in (
-        "mechanism", "label", "hallmarks", "direction", "perms", "best",
-        "direction_consistency", "p_perm", "lineage_proxy")}
+        "mechanism", "label", "direction_consistency", "p_perm", "lineage_proxy")}
     if rows:
         template.update({k: ([] if isinstance(v, list) else {} if isinstance(v, dict)
                              else 0 if isinstance(v, int) and not isinstance(v, bool) else None)
@@ -761,8 +787,12 @@ def converge(
         "lineage_proxy": f"taxonomic {rank} (coarse; no species tree yet)",
         "n_primary_findings": 0, "n_negative": 0, "n_review_mentions": 0,
         "direction_consistency": None, "p_perm": None, "topics": tks,
-        "docs_per_species": {}, "best": {}, "panel_absent": False,
+        "panel_absent": False,
     })
+    # Keys the real rows do not have must not appear on these either: a consumer that
+    # learns the shape from one row and reads it on another would get a KeyError.
+    for extra in ("best", "docs_per_species", "hallmarks"):
+        template.pop(extra, None)
     # Built from whichever topic has the comparison, so a pure depletion is not dropped
     # just because several topics are in scope.
     absent_source: dict[str, dict] = {}
@@ -780,7 +810,11 @@ def converge(
         blank = dict(template)
         blank.update({
             "mechanism": mech, "label": MECHANISMS[mech]["label"],
-            "enrichment": e, "enrichment_unavailable": enr.get("unavailable"),
+            # Only when ONE topic is in scope, exactly like the real rows: otherwise a
+            # consumer takes the `if enrichment:` branch and prints one arbitrary topic's
+            # ratio with no topic label at all.
+            "enrichment": e if len(tks) == 1 else None,
+            "enrichment_unavailable": enr.get("unavailable"),
             "enrichment_by_topic": {tk: r["rows"].get(mech) for tk, r in enr_by_topic.items()
                                     if r["rows"].get(mech)},
             "panel_absent": True,
@@ -838,7 +872,8 @@ def card_convergence(conn, pattern: str, rows: list[dict] | None = None, topic_k
 
 
 def render_enrichment_by_topic(conn, topic_keys: list[str] | None = None,
-                               min_tier: str = "mention", rows: list[dict] | None = None) -> str:
+                               min_tier: str = "mention", rows: list[dict] | None = None,
+                               extractor: str | None = None, perms: int | None = None) -> str:
     """The enrichment table(s): one per topic, each computed for that topic alone.
 
     Pooling denominators across topics manufactures findings, so each topic is measured
@@ -854,7 +889,13 @@ def render_enrichment_by_topic(conn, topic_keys: list[str] | None = None,
                                  else converge(conn, topic_keys=tks, min_tier=min_tier))
     out, missing = [], []
     for tk in tks:
-        block = render_enrichment(converge(conn, topic_keys=[tk], min_tier=min_tier))
+        # The caller's extractor and perms carry through: without them a model-extractor
+        # run showed lexicon rates beside model-derived species and lineage columns, and
+        # `--perms 0` still paid for 200 permutations per topic. perms=0 is enough here -
+        # this table does not use p_perm - but an explicit value from the caller wins.
+        block = render_enrichment(converge(
+            conn, topic_keys=[tk], min_tier=min_tier, extractor=extractor,
+            perms=0 if perms is None else perms))
         if block and "not compared against anything" not in block:
             out += [f"--- {tk} ---", block, ""]
         else:
@@ -948,6 +989,8 @@ def _render_enrichment_one(rows: list[dict], width: int = 96) -> str:
         # ">=58.1x" already tells the reader not to read the digits closely.
         if e["bound"] == "at least":
             shown = f">={e['enrichment']:.1f}x"
+        elif e["bound"] == "at most":
+            shown = f"<={e['enrichment']:.3f}x"
         elif e.get("imprecise"):
             shown = f"~{e['enrichment']:.1f}x"
         else:

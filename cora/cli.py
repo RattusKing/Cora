@@ -546,7 +546,8 @@ def cmd_graph(args):
         rows = graph.converge(conn, min_tier=args.min_tier, perms=args.perms, extractor=args.extractor, topic_keys=tks)
         # By topic: each block is its own single-topic comparison, so its species and
         # lineage columns belong to the topic in its heading.
-        enr = graph.render_enrichment_by_topic(conn, tks, min_tier=args.min_tier, rows=rows)
+        enr = graph.render_enrichment_by_topic(conn, tks, min_tier=args.min_tier, rows=rows,
+                                               extractor=args.extractor, perms=args.perms)
         if enr:
             print(enr)
             print()
@@ -666,7 +667,7 @@ def _add_topic(conn, args):
             key = input("key (lowercase, e.g. venom_analgesia): ").strip()
             name = input("name (e.g. Venom-derived painkillers): ").strip()
             question = input("one-line question: ").strip()
-            print(f"\nknown species keys: {', '.join(config.SPECIES)}")
+            print(f"\nknown panel species: {', '.join(config.PANEL_SPECIES)}")
             species = [s for s in input("species (space-separated keys): ").replace(",", " ").split() if s]
             print(f"\nknown mechanisms: {', '.join(_graph_mechanisms())}")
             mechs = [m for m in input("mechanisms (space-separated keys): ").replace(",", " ").split() if m]
@@ -677,6 +678,13 @@ def _add_topic(conn, args):
         unknown_sp = [s for s in species if s not in config.SPECIES]
         if unknown_sp:
             sys.exit(f"unknown species: {', '.join(unknown_sp)} (add them to cora/config.py first)")
+        # Checked here rather than at the end: `custom_topic` rejects it too, but by then
+        # `sys.exit` has discarded every answer the user typed.
+        as_panel = [s for s in species if s in config.CONTROL_SPECIES]
+        if as_panel:
+            sys.exit(f"{', '.join(as_panel)} {'is a comparator' if len(as_panel) == 1 else 'are comparators'}"
+                     " and cannot be in a panel - they are what the panel is measured"
+                     " against. The comparator prompt comes next.")
         unknown_m = [m for m in mechs if m not in _graph_mechanisms()]
         if unknown_m:
             sys.exit(f"unknown mechanisms: {', '.join(unknown_m)}")
@@ -687,9 +695,10 @@ def _add_topic(conn, args):
         try:
             spec = tp.custom_topic(key=key, name=name, question=question, terms=terms,
                                    species=species, mechanisms=mechs, controls=controls,
-                                   control_note=("" if not controls else
-                                                 "Comparators chosen when this topic was added; "
-                                                 "say here what the comparison cannot settle."))
+                                   # Left empty: a non-empty note is printed to the
+                                   # reader as `caveat:`, and a placeholder there shows an
+                                   # author to-do as if it were a limitation of the data.
+                                   control_note="")
         except tp.TopicError as e:
             sys.exit(str(e))
 

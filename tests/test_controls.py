@@ -1013,5 +1013,105 @@ def test_the_blank_row_template_is_complete_without_any_panel_findings(fresh):
     _seed(fresh, panel_hits=0, control_hits=20, n_panel=50, n_ctl=100)
     rows = graph.converge(fresh, topic_keys=["aging"])
     assert rows, "the depletion rows vanished"
-    for key in ("hallmarks", "direction", "perms", "best", "p_perm", "lineage_proxy"):
+    for key in ("mechanism", "label", "p_perm", "lineage_proxy", "panel_absent",
+                "n_species", "n_lineages", "enrichment"):
         assert key in rows[0], f"{key} missing from a blank row"
+    # And nothing a real row lacks: a consumer that learns the shape from one of these
+    # and reads it on a real row would get a KeyError.
+    _seed(fresh, panel_hits=5, control_hits=5)
+    real = next(r for r in graph.converge(fresh, topic_keys=["aging"])
+                if not r["panel_absent"])
+    blank = next((r for r in graph.converge(fresh, topic_keys=["aging"])
+                  if r["panel_absent"]), None)
+    if blank:
+        assert not (set(blank) - set(real)), f"blank rows carry extra keys: {set(blank) - set(real)}"
+
+
+# --- what a ninth review pass found ---------------------------------------------------
+
+def test_a_panel_absent_row_does_not_leak_one_topics_ratio_onto_a_card(fresh):
+    """The blank rows set `enrichment` from whichever topic came first in the map, so a
+    card on a multi-topic install took the single-topic branch and printed an unlabelled
+    ratio - the thing the per-topic branch was added to prevent."""
+    _seed(fresh, panel_hits=0, control_hits=12, n_panel=20, n_ctl=30)
+    rows = graph.converge(fresh, topic_keys=["aging", "hibernation"])
+    blank = next(r for r in rows if r["panel_absent"])
+    assert blank["enrichment"] is None, "an unlabelled single-topic ratio reached the row"
+    assert "aging" in blank["enrichment_by_topic"]
+
+    one = graph.converge(fresh, topic_keys=["aging"])
+    assert next(r for r in one if r["panel_absent"])["enrichment"] is not None
+
+
+def test_a_narrow_topic_can_still_report_a_lower_bound(fresh):
+    """The "every comparator rate is zero" guard could not tell a stale graph from a
+    vocabulary the comparators genuinely never mention, and discarded the result either
+    way - so a one-mechanism topic, which is what `cora topics --add` produces, could
+    never report an enrichment at all."""
+    _seed(fresh, panel_hits=20, control_hits=0)
+    # The comparators DO carry a finding, just not in this topic's vocabulary.
+    fresh.execute(
+        """INSERT OR IGNORE INTO findings (pmid, species_key, mechanism, hallmarks, tier,
+           direction, evidence_type, quote, extractor, created_at)
+           VALUES ('c0','mouse','senescence','[]','association','up','primary','q','lexicon-v1',?)""",
+        (db.now_iso(),),
+    )
+    fresh.commit()
+    e = graph.enrichment(fresh, ["aging"])
+    assert e["rows"], e.get("unavailable")
+    row = e["rows"]["dna_repair"]
+    assert row["bound"] == "at least" and row["q"] < 0.001
+
+    # But a genuinely stale graph is still refused.
+    fresh.execute("DELETE FROM findings WHERE species_key = 'mouse'")
+    fresh.commit()
+    stale = graph.enrichment(fresh, ["aging"])
+    assert stale["rows"] == {} and "graph build" in stale["unavailable"]
+
+
+def test_a_model_build_does_not_pay_to_read_comparator_papers(fresh):
+    """`enrichment` pins the lexicon on both sides and nothing else reads comparator
+    findings, so sending them to a paid model was ~1,148 discarded calls against 669
+    useful ones on the aging corpus."""
+    # Real text, so the lexicon genuinely has something to find on the comparator side.
+    text = "Enhanced DNA repair capacity was observed in these animals. " * 3
+    for i in range(4):
+        db.upsert_doc(fresh, {"pmid": f"p{i}", "title": "t", "abstract": text, "journal": "J",
+                              "pub_year": 2020, "pub_types": [], "mesh": [], "doi": "",
+                              "entrez_date": "", "flags": [], "retrieved_at": "",
+                              "snapshot_file": ""}, "naked_mole_rat", "aging")
+    for i in range(6):
+        db.upsert_doc(fresh, {"pmid": f"c{i}", "title": "t", "abstract": text, "journal": "J",
+                              "pub_year": 2020, "pub_types": [], "mesh": [], "doi": "",
+                              "entrez_date": "", "flags": [], "retrieved_at": "",
+                              "snapshot_file": ""}, "mouse", "aging")
+    fresh.commit()
+    seen: list[str] = []
+
+    class FakeModel:
+        name = "model-test"
+
+        def extract(self, doc, vocab):
+            seen.append(doc["pmid"])
+            return []
+
+    out = graph.build(fresh, FakeModel(), topic_keys=["aging"], log=lambda *a: None)
+    assert out["docs"] == 10
+    assert not [p for p in seen if p.startswith("c")], "paid calls on comparator papers"
+    assert len(seen) == 4
+    # And they are still read, by the lexicon, so the comparison can be made at all.
+    assert {r[0] for r in fresh.execute("SELECT DISTINCT species_key FROM findings")} == {"mouse"}
+
+
+def test_absent_from_the_panel_is_an_upper_bound_not_zero(fresh):
+    """A plain ratio gives exactly 0.0, and "0x LESS common" is a degenerate multiplier
+    for the class of result the README leads with."""
+    _seed(fresh, panel_hits=0, control_hits=20, n_panel=50, n_ctl=50)
+    row = graph.enrichment(fresh, ["aging"])["rows"]["dna_repair"]
+    assert row["bound"] == "at most" and 0 < row["enrichment"] < 0.1
+    assert row["direction"] == "under"
+    text = graph.render_enrichment(graph.converge(fresh, topic_keys=["aging"]))
+    assert "0.00x" not in text and "<=" in text
+
+    from cora.card import _enrichment_phrase
+    assert _enrichment_phrase(row).startswith("at most ")
