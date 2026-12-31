@@ -320,6 +320,19 @@ def connect(path: str | Path | None = None) -> sqlite3.Connection:
 
 # --- docs -----------------------------------------------------------------
 
+def species_labels(doc: dict) -> dict:
+    """The species a card may claim this paper for, with comparators named apart.
+
+    One list for both had the assistant writing "across mouse and naked mole-rat", which
+    makes the animal without the trait an example of it.
+    """
+    out = {"species": [k for k in doc.get("species", []) if k not in config.CONTROL_SPECIES]}
+    also = [k for k in doc.get("species", []) if k in config.CONTROL_SPECIES]
+    if also:
+        out["compared_against"] = also
+    return out
+
+
 def _row_to_doc(r) -> dict:
     d = dict(r)
     from . import config

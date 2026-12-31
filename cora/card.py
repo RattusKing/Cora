@@ -204,14 +204,12 @@ def _enrichment_phrase(e: dict) -> str:
         size = f"about {e['enrichment']:g}x"
     else:
         size = f"{e['enrichment']:g}x"
-    how = {"over": "more common than", "under": "LESS common than"}.get(
-        e["direction"], "as common as")
     tail = "" if e["q"] < 0.05 else " · not significant"
     coarse = " · rests on under 5 comparator papers" if e.get("imprecise") else ""
     # The comparison's own species count, not the card's: across topics or extractors the
     # card can list several species while this rate rests on one.
     only = " · ONE species, so not convergence" if e.get("n_species") == 1 else ""
-    return (f"{size} {how} in {names} ({e['panel_rate']}% vs {e['control_rate']}% of "
+    return (f"{size} as common as in {names} ({e['panel_rate']}% vs {e['control_rate']}% of "
             f"papers, q={e['q']:.3f}){tail}{coarse}{only}")
 
 

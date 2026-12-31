@@ -209,10 +209,10 @@ function renderCard(row) {
       ${c.flags.map(f=>`<span class="band flag">${esc(f)}</span>`).join('')}</div>
     ${(c.convergence||[]).slice(0,2).map(cv => `<div class="meta"><b>conv:</b> ${esc(cv.label)}: ${cv.n_species} species · ${cv.n_lineages} lineages (${esc(cv.lineages.join(', '))})${(!('enrichment' in cv)) ? (cv.p_perm != null ? ` · p_perm ${Number(cv.p_perm).toFixed(2)} (breadth only; this card predates the comparator panels)` : '')
       : (!cv.enrichment && cv.enrichment_by_topic && Object.keys(cv.enrichment_by_topic).length)
-        ? Object.entries(cv.enrichment_by_topic).map(([tk, pe]) => ` · [${esc(tk)}] ${pe.enrichment == null ? (pe.direction === 'too_few' ? 'too few papers to compare' : 'no rate to compare') : `${pe.bound ? pe.bound + ' ' : (pe.imprecise ? 'about ' : '')}${pe.enrichment}x ${pe.direction === 'over' ? 'more common than' : (pe.direction === 'under' ? 'LESS common than' : 'as common as')} in ${esc((pe.control_names||[]).join(', '))} (q=${Number(pe.q).toFixed(3)})${pe.q < 0.05 ? '' : ', not significant'}${pe.n_species === 1 ? ', one species only' : ''}`}`).join('')
+        ? Object.entries(cv.enrichment_by_topic).map(([tk, pe]) => ` · [${esc(tk)}] ${pe.enrichment == null ? (pe.direction === 'too_few' ? 'too few papers to compare' : 'no rate to compare') : `${pe.bound ? pe.bound + ' ' : (pe.imprecise ? 'about ' : '')}${pe.enrichment}x as common as in ${esc((pe.control_names||[]).join(', '))} (q=${Number(pe.q).toFixed(3)})${pe.q < 0.05 ? '' : ', not significant'}${pe.n_species === 1 ? ', one species only' : ''}`}`).join('')
       : cv.enrichment ? (cv.enrichment.enrichment == null
         ? (cv.enrichment.direction === 'too_few' ? ' · too few papers to compare' : ` · not mentioned in ${esc((cv.enrichment.control_names||[]).join(', '))} either`)
-        : ` · ${cv.enrichment.bound === 'at least' ? 'at least ' : (cv.enrichment.bound === 'at most' ? 'at most ' : (cv.enrichment.imprecise ? 'about ' : ''))}${cv.enrichment.enrichment}x ${cv.enrichment.direction === 'over' ? 'more common than' : (cv.enrichment.direction === 'under' ? 'LESS common than' : 'as common as')} in ${esc((cv.enrichment.control_names||[]).join(', '))} (${cv.enrichment.panel_rate}% vs ${cv.enrichment.control_rate}%, q=${Number(cv.enrichment.q).toFixed(3)})${cv.enrichment.q >= 0.05 ? ', not significant' : ''}${cv.enrichment.n_species === 1 ? ', one species only' : ''}`)
+        : ` · ${cv.enrichment.bound === 'at least' ? 'at least ' : (cv.enrichment.bound === 'at most' ? 'at most ' : (cv.enrichment.imprecise ? 'about ' : ''))}${cv.enrichment.enrichment}x as common as in ${esc((cv.enrichment.control_names||[]).join(', '))} (${cv.enrichment.panel_rate}% vs ${cv.enrichment.control_rate}%, q=${Number(cv.enrichment.q).toFixed(3)})${cv.enrichment.q >= 0.05 ? ', not significant' : ''}${cv.enrichment.n_species === 1 ? ', one species only' : ''}`)
       : (cv.enrichment_unavailable ? ' · not compared: ' + esc(cv.enrichment_unavailable) : '')}${cv.n_negative ? ' · ' + cv.n_negative + ' negative' : ''}</div>`).join('')}
     ${pc ? (pc.passed
         ? `<div class="meta">check: pass (${esc(pc.judge_model || 'mechanical only')})${pc.judged ? ` supported=${esc(pc.supported)} strength=${esc(pc.strength)}` : ''}${pc.retried ? ' · pattern rewritten once' : ''}</div>`
@@ -242,7 +242,7 @@ async function expand(id) {
   let html = c.draft.evidence.map(e => {
     const d = docs[e.pmid] || {};
     const fl = (d.flags||[]).length ? ` <span class="flag">!! ${esc(d.flags.join(', '))}</span>` : '';
-    return `<div class="ev">• <a target="_blank" href="https://pubmed.ncbi.nlm.nih.gov/${esc(e.pmid)}/">PMID ${esc(e.pmid)}</a> (${esc(d.pub_year||'?')}; ${esc((d.species||[]).join(', '))}) — “${esc(e.quote)}”${fl}</div>`;
+    return `<div class="ev">• <a target="_blank" href="https://pubmed.ncbi.nlm.nih.gov/${esc(e.pmid)}/">PMID ${esc(e.pmid)}</a> (${esc(d.pub_year||'?')}; ${esc((d.species||[]).join(', '))}${d.compared_against ? '; compared against ' + esc(d.compared_against.join(', ')) : ''}) — “${esc(e.quote)}”${fl}</div>`;
   }).join('');
   if (c.gate.failed.length) html += c.gate.failed.map(f => `<div class="ev dropped">dropped [${esc(f.reason)}] PMID ${esc(f.pmid)}: “${esc(f.quote.slice(0,120))}”</div>`).join('');
   if ((r.updates||[]).length) {

@@ -153,19 +153,6 @@ def _fulltext_status(conn, tks: list[str]) -> dict:
     }
 
 
-def _species_of(doc: dict) -> dict:
-    """The species a card may claim this paper for, with comparators named apart.
-
-    One list for both had the assistant writing "across mouse and naked mole-rat", which
-    makes the animal without the trait an example of it.
-    """
-    out = {"species": [k for k in doc.get("species", []) if k not in config.CONTROL_SPECIES]}
-    also = [k for k in doc.get("species", []) if k in config.CONTROL_SPECIES]
-    if also:
-        out["compared_against"] = also
-    return out
-
-
 def search(conn, query: str, topic_keys: list[str] | None = None,
            species_keys: list[str] | None = None, k: int = 8) -> dict:
     """Ranked abstracts for a query. The text is returned in full so quotes can be exact."""
@@ -201,7 +188,7 @@ def search(conn, query: str, topic_keys: list[str] | None = None,
                 "title": d.get("title", ""),
                 "year": d.get("pub_year"),
                 "journal": d.get("journal"),
-                **_species_of(d),
+                **db.species_labels(d),
                 "topics": d.get("topics", []),
                 "publication_types": d.get("pub_types") or [],
                 "flags": d.get("flags") or [],
@@ -259,7 +246,7 @@ def read_paper(conn, pmid: str, kind: str | None = None, query: str | None = Non
         "title": doc.get("title", ""),
         "year": doc.get("pub_year"),
         "journal": doc.get("journal"),
-        **_species_of(doc),
+        **db.species_labels(doc),
         "url": PUBMED.format(pmid),
         "abstract": doc.get("abstract", ""),
     }
@@ -377,7 +364,7 @@ def search_passages(conn, query: str, topic_keys: list[str] | None = None,
                 "pmid": p["pmid"],
                 "title": p.get("title", ""),
                 "year": p.get("pub_year"),
-                **_species_of(p),
+                **db.species_labels(p),
                 "section": p.get("path", ""),
                 "section_kind": p.get("kind", ""),
                 "url": PUBMED.format(p["pmid"]),
@@ -836,7 +823,7 @@ def _card_detail(conn, card: Card) -> dict:
                 "note": e.note,
                 "title": docs.get(e.pmid, {}).get("title", ""),
                 "year": docs.get(e.pmid, {}).get("pub_year"),
-                **_species_of(docs.get(e.pmid, {})),
+                **db.species_labels(docs.get(e.pmid, {})),
                 "flags": docs.get(e.pmid, {}).get("flags", []),
                 "url": PUBMED.format(e.pmid),
             }

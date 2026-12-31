@@ -72,7 +72,7 @@ def _esearch_once(term: str, retmax: int, lo: int | None = None,
     time.sleep(config.EUTILS_SLEEP)
     try:
         reply = json.loads(raw)
-        res = reply.get("esearchresult") or {}
+        res = (reply.get("esearchresult") if isinstance(reply, dict) else None) or {}
     except json.JSONDecodeError as e:
         # PubMed returns its errors as JSON with a raw newline inside the string, which
         # does not parse. This RAISES rather than treating the window as empty: a silently
@@ -88,7 +88,10 @@ def _esearch_once(term: str, retmax: int, lo: int | None = None,
     except (KeyError, TypeError, ValueError):
         # "API rate limit exceeded" arrives as a 200 with no count. Read as zero, it recorded
         # the pair as fetched and empty, or dropped one span of years from the sample.
-        raise RuntimeError(f"PubMed gave no result count: {str(reply)[:200]}") from None
+        # Only NCBI's own error text: the rest of that reply echoes the API key back, and this
+        # message ends up in logs and in the browser.
+        why = reply.get("error") if isinstance(reply, dict) else None
+        raise RuntimeError(f"PubMed gave no result count: {str(why or 'no reason given')[:200]}") from None
     return count, list(res.get("idlist", []))
 
 
@@ -334,8 +337,10 @@ def ingest_species(
     # (or a first fetch, which has nothing to release). A capped search cannot say what the
     # new terms exclude, so it releases nothing.
     requeried = (previous is None or (previous["query"] != term and
-                                      not previous["query"].startswith("(migrated"))) and len(pmids) < retmax
-    if docs and (sample is not None or requeried):
+                                      not previous["query"].startswith("(migrated"))) and len(pmids) < min(retmax, ESEARCH_CAP)
+    # Nothing found is a real answer, because a failed search raises. PMIDs found but nothing
+    # fetched is not one, so it changes nothing.
+    if (docs or not pmids) and (sample is not None or requeried):
         # Re-sampling REPLACES the previous sample. `recheck` sends the user here precisely
         # to stop a comparator corpus growing without bound, but an upsert-only ingest left
         # both draws in place: the seeded sample indexes into the id list, so a universe
@@ -365,6 +370,10 @@ def ingest_species(
     }
 
 
+class IngestIncomplete(RuntimeError):
+    """Some pairs could not be fetched. Every other pair was, and is saved."""
+
+
 def ingest_all(
     conn,
     species_keys: list[str] | None = None,
@@ -385,12 +394,19 @@ def ingest_all(
         tks = topics.resolve(topic_keys, conn)
         pairs = topics.pairs(tks, species_keys, conn, controls=controls)
     results = []
+    failed: list[str] = []
     manifest = load_manifest() or _empty_manifest()
     manifest.setdefault("pairs", {})
     for tk, sk in pairs:
         sp = config.SPECIES[sk]
-        r = ingest_species(conn, sp, registry[tk], log=log, search_fn=search_fn, fetch_fn=fetch_fn,
-                           sample=config.CONTROL_SAMPLE if sp.control else None)
+        try:
+            r = ingest_species(conn, sp, registry[tk], log=log, search_fn=search_fn, fetch_fn=fetch_fn,
+                               sample=config.CONTROL_SAMPLE if sp.control else None)
+        except Exception as e:  # network, NCBI outage: the other pairs may still work
+            conn.rollback()
+            failed.append(f"{pair_id(tk, sk)} ({e})")
+            log(f"[{pair_id(tk, sk)}] failed: {e}")
+            continue
         results.append(r)
         manifest["pairs"][pair_id(tk, sk)] = {
             "topic": tk, "species": sk, "query": r["query"], "date": r["date"], "updated": r["date"],
@@ -408,10 +424,14 @@ def ingest_all(
         save_manifest(manifest)
     stored = sum(r["stored"] for r in results)
     manifest.setdefault("runs", []).append(
-        {"date": db.today(), "kind": "ingest", "pairs": [pair_id(t, s) for t, s in pairs], "stored": stored}
+        {"date": db.today(), "kind": "ingest", "pairs": [pair_id(r["topic"], r["species"]) for r in results], "stored": stored}
     )
     save_manifest(manifest)
-    db.log_event(conn, "ingest", {"pairs": [pair_id(t, s) for t, s in pairs], "stored": stored})
+    db.log_event(conn, "ingest", {"pairs": [pair_id(r["topic"], r["species"]) for r in results],
+                                  "stored": stored, "failed": len(failed)})
+    if failed:
+        raise IngestIncomplete(f"{len(failed)} of {len(pairs)} topic/species pairs could not be "
+                               f"fetched; the rest are saved. Run it again for: {'; '.join(failed)}")
     return results
 
 
@@ -455,10 +475,21 @@ def update_species(
     new = [p for p in current if p not in old]
     gone = sorted(old - set(current))
     docs = (fetch_fn or fetch_docs)(new, tag, log=log) if new else []
+    # A re-check only adds. If the search terms changed since the last full fetch, recording
+    # the new ones here would tell `cora ingest` the old papers had already been released.
+    recorded = conn.execute("SELECT query FROM ingest_state WHERE topic_key = ? AND species_key = ?",
+                            (topic.key, species.key)).fetchone()
+    held = conn.execute("SELECT 1 FROM doc_pair WHERE topic_key = ? AND species_key = ? LIMIT 1",
+                        (topic.key, species.key)).fetchone()
+    stale_terms = (recorded["query"] != term and not recorded["query"].startswith("(migrated")
+                   if recorded else held is not None)
     for d in docs:
         db.upsert_doc(conn, d, species.key, topic_key=topic.key)
     conn.commit()
-    if new:
+    if stale_terms:
+        log(f"[{tag}] its search terms changed since it was last fetched in full - run "
+            f"`cora ingest --topic {topic.key} --species {species.key}`")
+    elif new:
         db.record_ingest(conn, topic.key, species.key, term, len(current), len(docs), accumulate=True)
     log(f"[{tag}] {len(current)} PMIDs now; {len(new)} new, {len(gone)} no longer returned; stored {len(docs)}")
     return {

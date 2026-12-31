@@ -81,7 +81,7 @@ def match_new_docs(cards: list[Card], new_docs: list[dict], k: int = 5, corpus_d
             if len(shared) >= MIN_SHARED_TERMS:
                 reasons.append("shares pattern terms: " + ", ".join(sorted(shared)[:5]))
             if reasons:
-                touches.append(Touch(card_id=card.id, pmid=d["pmid"], title=d.get("title", ""), pub_year=d.get("pub_year"), species=d.get("species", []), reasons=reasons))
+                touches.append(Touch(card_id=card.id, pmid=d["pmid"], title=d.get("title", ""), pub_year=d.get("pub_year"), species=db.species_labels(d)["species"], reasons=reasons))
     return touches
 
 

@@ -129,7 +129,11 @@ def cmd_ingest(args):
     keys = args.species
     if keys:
         _validate_species(keys)
-    results = ingest.ingest_all(conn, keys, topic_keys=tks)
+    try:
+        results = ingest.ingest_all(conn, keys, topic_keys=tks)
+    except ingest.IngestIncomplete as e:
+        conn.close()
+        sys.exit(str(e))
     for r in results:
         print(f"{r['topic']}/{r['species']}: {r['stored']} abstracts stored ({r['dropped_no_abstract']} had no abstract)")
     print(f"manifest: {config.MANIFEST_PATH}")

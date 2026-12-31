@@ -983,7 +983,7 @@ def test_a_card_spanning_topics_still_gets_a_number(fresh):
     assert rows, "no convergence rows at all"
     per = rows[0].get("enrichment_by_topic") or {}
     assert "aging" in per, rows[0].get("enrichment_unavailable")
-    assert "more common than" in _enrichment_phrase(per["aging"])
+    assert "as common as in house mouse" in _enrichment_phrase(per["aging"])
 
 
 def test_the_card_keeps_the_imprecise_marker(fresh):
@@ -1404,7 +1404,7 @@ def test_a_sample_is_not_drawn_from_a_short_set(monkeypatch):
 
 
 def test_a_drafter_is_never_told_a_paper_shows_the_pattern_in_a_comparator(fresh):
-    from cora import connect, generate
+    from cora import generate
     from cora.llm import MockLLM
 
     for sp in ("mouse", "naked_mole_rat"):
@@ -1418,7 +1418,7 @@ def test_a_drafter_is_never_told_a_paper_shows_the_pattern_in_a_comparator(fresh
             return super().draft(query, passages, *a, **k)
     generate.ask(fresh, "telomere length", llm=Spy(), topic_keys=["aging"])
     assert [p["species"] for p in seen] == [["naked_mole_rat"]]
-    assert connect._species_of({"species": ["mouse", "naked_mole_rat"]}) == {
+    assert db.species_labels({"species": ["mouse", "naked_mole_rat"]}) == {
         "species": ["naked_mole_rat"], "compared_against": ["mouse"]}
 
 
@@ -1491,3 +1491,78 @@ def test_a_build_that_fails_part_way_leaves_the_previous_one_intact(fresh):
         _build(fresh, extractor=Dies())
     db.log_event(fresh, "setup", {})  # commits whatever is pending, as setup does
     assert graph.enrichment(fresh, ["aging"])["rows"]["dna_repair"] == before
+
+
+def test_a_rate_limit_reply_never_puts_the_api_key_in_the_message(monkeypatch):
+    """NCBI echoes the key in that reply, and the message reaches logs and the browser."""
+    from cora import ingest
+
+    monkeypatch.setattr(ingest, "_get", lambda *a, **k:
+                        b'{"error":"API rate limit exceeded","api-key":"SECRET123","count":"11"}')
+    monkeypatch.setattr(config, "EUTILS_SLEEP", 0)
+    with pytest.raises(RuntimeError) as e:
+        ingest.esearch("x")
+    assert "rate limit" in str(e.value) and "SECRET123" not in str(e.value)
+
+
+def _fetch(pmids, tag, log=None, **k):
+    return [{"pmid": x, "title": "t", "abstract": NOTHING, "journal": "J", "pub_year": 2020,
+             "pub_types": [], "flags": [], "retrieved_at": ""} for x in pmids]
+
+
+def _held(conn, species="naked_mole_rat", topic="aging"):
+    return _col(conn, "SELECT pmid FROM doc_pair WHERE topic_key = ? AND species_key = ?", topic, species)
+
+
+@pytest.mark.parametrize("found, kept", [
+    (9999, ["old"]),   # PubMed's cap: "old" may well still match, so nothing is released
+    (50, []), (0, []),  # a complete answer, including a real zero
+])
+def test_changed_terms_release_papers_only_on_a_complete_answer(fresh, found, kept):
+    from cora import ingest
+
+    _paper(fresh, "old", "naked_mole_rat"); fresh.commit()
+    ingest.ingest_species(fresh, config.SPECIES["naked_mole_rat"], topics.BUILTIN["aging"],
+                          search_fn=lambda q: [f"n{i}" for i in range(found)], fetch_fn=_fetch,
+                          log=lambda *a: None)
+    assert [x for x in _held(fresh) if x == "old"] == kept
+
+
+def test_a_recheck_does_not_hide_that_the_terms_changed(fresh):
+    from dataclasses import replace
+
+    from cora import ingest
+
+    sp, new = config.SPECIES["naked_mole_rat"], replace(topics.BUILTIN["aging"], terms="narrow")
+    quiet = dict(fetch_fn=_fetch, log=lambda *a: None)
+    ingest.ingest_species(fresh, sp, topics.BUILTIN["aging"], search_fn=lambda q: ["a", "b"], **quiet)
+    ingest.update_species(fresh, sp, None, new, search_fn=lambda q: ["a", "c"], **quiet)
+    ingest.ingest_species(fresh, sp, new, search_fn=lambda q: ["a", "c"], **quiet)
+    assert _held(fresh) == ["a", "c"]
+    db.forget_ingest_state(fresh, "aging")
+    ingest.update_species(fresh, sp, None, new, search_fn=lambda q: ["a", "c", "d"], **quiet)
+    assert not db.ingested_pairs(fresh), "setup would skip a pair whose terms were edited"
+
+
+def test_one_failing_pair_does_not_stop_the_others(monkeypatch, tmp_path, fresh):
+    from cora import ingest
+
+    monkeypatch.setattr(config, "MANIFEST_PATH", tmp_path / "manifest.json")
+
+    def search(term):
+        if "Heterocephalus" in term:
+            raise RuntimeError("PubMed is down")
+        return ["x1"]
+    with pytest.raises(ingest.IngestIncomplete, match="1 of 2.*naked_mole_rat.*PubMed is down"):
+        ingest.ingest_all(fresh, search_fn=search, fetch_fn=_fetch, log=lambda *a: None,
+                          pairs=[("aging", "naked_mole_rat"), ("aging", "hydra")])
+    assert db.ingested_pairs(fresh) == {("aging", "hydra")}
+
+
+def test_the_ratio_is_worded_as_a_ratio(fresh):
+    """"At most 0.04x LESS common" reads as a sliver less common. It means 25 times rarer."""
+    from cora.card import _enrichment_phrase
+
+    _seed(fresh, panel_hits=0, control_hits=40)
+    text = _enrichment_phrase(graph.enrichment(fresh, ["aging"])["rows"]["dna_repair"])
+    assert text.startswith("at most 0.0") and "as common as in" in text and "LESS" not in text

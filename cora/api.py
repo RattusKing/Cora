@@ -47,7 +47,7 @@ class CheckBody(BaseModel):
 def _doc_meta(conn, card) -> dict[str, dict]:
     docs = db.docs_by_pmid(conn, [e.pmid for e in card.draft.evidence], fulltext=False)
     return {
-        p: {"title": d.get("title"), "pub_year": d.get("pub_year"), "species": d.get("species", []), "journal": d.get("journal"), "flags": d.get("flags", [])}
+        p: {"title": d.get("title"), "pub_year": d.get("pub_year"), **db.species_labels(d), "journal": d.get("journal"), "flags": d.get("flags", [])}
         for p, d in docs.items()
     }
 
