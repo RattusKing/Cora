@@ -355,6 +355,11 @@ def ingest_all(
             "topic": tk, "species": sk, "query": r["query"], "date": r["date"], "updated": r["date"],
             "n_pmids": len(r["pmids"]), "stored": r["stored"], "pmids": r["pmids"],
             "control": r.get("control", False), "sampled_from": r.get("sampled_from", 0),
+            # Kept separate from `sampled_from` so a gap between what the sample saw and
+            # what actually matched is visible here rather than papered over: the stale
+            # `sampled_from: 9999` in this file is what exposed the truncation bug.
+            "matching_total": r.get("matching_total", 0),
+            "unreachable": r.get("unreachable", 0),
         }
     stored = sum(r["stored"] for r in results)
     manifest.setdefault("runs", []).append(
