@@ -631,8 +631,12 @@ def test_a_comparative_paper_does_not_count_as_two_species_on_a_card(fresh):
     fresh.commit()
 
     doc = db.docs_by_pmid(fresh, ["both1"], fulltext=False)["both1"]
-    assert doc["species"] == ["naked_mole_rat"], "a comparator is in the paper's species"
-    assert doc["comparator_species"] == ["mouse"], "the comparator link was discarded"
+    # `species` keeps every link, because the extractors must attribute a comparator
+    # paper to its comparator species - filtering it there stored every comparator
+    # finding under species_key '?' and silently disabled enrichment altogether.
+    assert doc["species"] == ["mouse", "naked_mole_rat"]
+    assert doc["panel_species"] == ["naked_mole_rat"], "a comparator can be card support"
+    assert doc["comparator_species"] == ["mouse"]
 
     out = connect.submit_card(
         fresh, query="dna repair", pattern="DNA repair recurs across the panel",
@@ -683,3 +687,61 @@ def test_re_sampling_a_comparator_replaces_the_previous_sample(monkeypatch, fres
     run(1)  # the universe gained one paper, so the seeded draw moves
     assert db.count_control_docs(fresh) == 200, \
         f"the comparator corpus grew to {db.count_control_docs(fresh)} instead of being replaced"
+
+
+def test_the_extractors_still_see_comparator_species(fresh):
+    """The regression this PR nearly shipped: filtering comparators out of a paper's
+    species list broke the feature end to end. Both extractors build findings from that
+    list, so every comparator finding was stored under species_key '?' and `enrichment`
+    returned its "none carries a finding - run `cora graph build`" refusal, telling the
+    user to run the command that had just produced the broken state. The full suite
+    passed throughout.
+    """
+    for i in range(10):
+        db.upsert_doc(fresh, {"pmid": f"c{i}", "title": "t",
+                              "abstract": "Enhanced DNA repair capacity was observed. " * 3,
+                              "journal": "J", "pub_year": 2020, "pub_types": [], "mesh": [],
+                              "doi": "", "entrez_date": "", "flags": [], "retrieved_at": "",
+                              "snapshot_file": ""}, "mouse", "aging")
+        db.upsert_doc(fresh, {"pmid": f"p{i}", "title": "t",
+                              "abstract": "Enhanced DNA repair capacity was observed. " * 3,
+                              "journal": "J", "pub_year": 2020, "pub_types": [], "mesh": [],
+                              "doi": "", "entrez_date": "", "flags": [], "retrieved_at": "",
+                              "snapshot_file": ""}, "naked_mole_rat", "aging")
+    fresh.commit()
+    graph.build(fresh, graph.LexiconExtractor(), topic_keys=["aging"], log=lambda *a: None)
+    by_species = {r["species_key"] for r in fresh.execute(
+        "SELECT DISTINCT species_key FROM findings")}
+    assert by_species == {"mouse", "naked_mole_rat"}, f"findings attributed to {by_species}"
+    e = graph.enrichment(fresh, ["aging"])
+    assert e["rows"], e.get("unavailable")
+    assert e["control_papers"] == 10 and e["panel_papers"] == 10
+
+
+def test_re_sampling_one_topic_does_not_wipe_another_topics_sample(monkeypatch, fresh):
+    """Mouse is a comparator in four topics and rat in all five, each with a different
+    query and so a disjoint sample. A species-wide delete wiped the previous topic's
+    sample while `record_ingest` still marked that pair done, leaving it silently empty.
+    """
+    from cora import ingest
+
+    def ingest_pair(topic_key: str, base: int):
+        monkeypatch.setattr(ingest, "esearch_all", lambda term, log=None: (
+            [str(base + i) for i in range(500)], 500, 0))
+        monkeypatch.setattr(ingest, "fetch_docs", lambda pmids, tag, log=None: [
+            {"pmid": p, "title": "t", "abstract": "a" * 80, "journal": "J", "pub_year": 2020,
+             "pub_types": [], "mesh": [], "doi": "", "entrez_date": "", "flags": [],
+             "retrieved_at": "", "snapshot_file": ""} for p in pmids])
+        ingest.ingest_species(fresh, config.SPECIES["mouse"], topics.BUILTIN[topic_key],
+                              sample=100, log=lambda *a: None)
+
+    def held(topic_key: str) -> int:
+        return fresh.execute(
+            """SELECT COUNT(*) FROM doc_species s JOIN doc_topic t ON t.pmid = s.pmid
+               WHERE s.species_key = 'mouse' AND t.topic_key = ?""", (topic_key,)).fetchone()[0]
+
+    ingest_pair("aging", 100000)
+    assert held("aging") == 100
+    ingest_pair("regeneration", 900000)
+    assert held("aging") == 100, "ingesting another topic wiped this topic's sample"
+    assert held("regeneration") == 100

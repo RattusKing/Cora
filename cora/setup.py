@@ -87,7 +87,12 @@ def run(
                 before = db.count_docs(conn, include_controls=True)
                 ingest.ingest_all(conn, log=log, search_fn=search_fn, fetch_fn=fetch_fn, pairs=todo)
                 added = db.count_docs(conn, include_controls=True) - before
-                res.add("ingest", "ok", f"{added} new unique abstracts for {len(todo)} topic/species pairs")
+                # Both counts over the same set: a panel-only abstract count beside a
+                # panel-plus-comparator pair count does not describe one thing.
+                n_ctl_pairs = sum(1 for _, sk in todo if sk in config.CONTROL_SPECIES)
+                scope = (f"{len(todo)} topic/species pairs"
+                         + (f" ({n_ctl_pairs} of them comparators)" if n_ctl_pairs else ""))
+                res.add("ingest", "ok", f"{added} new unique abstracts for {scope}")
             except Exception as e:  # network, NCBI outage
                 res.add("ingest", "failed", f"{type(e).__name__}: {e}")
 

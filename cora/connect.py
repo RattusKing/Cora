@@ -435,7 +435,7 @@ def submit_card(
     docs_map = db.docs_by_pmid(conn, sorted({p for p in cited if p}))
     support: dict[str, list[str]] = {}
     for item in items:
-        for sp in docs_map.get(item.pmid, {}).get("species", []):
+        for sp in docs_map.get(item.pmid, {}).get("panel_species", []):
             support.setdefault(sp, []).append(item.pmid)
 
     draft = CardDraft(
@@ -459,12 +459,12 @@ def submit_card(
     # No model judge: the caller's own model must not grade its own pattern. The mechanical
     # strength check runs alone and the card is marked for the human.
     sources = [
-        {"pmid": e.pmid, "quote": e.quote, "species": docs_map.get(e.pmid, {}).get("species", [])}
+        {"pmid": e.pmid, "quote": e.quote, "species": docs_map.get(e.pmid, {}).get("panel_species", [])}
         for e in filtered.evidence
     ]
     pc = check_pattern(filtered.pattern, sources, None)
 
-    species_scope = sorted({s for e in filtered.evidence for s in docs_map.get(e.pmid, {}).get("species", [])})
+    species_scope = sorted({s for e in filtered.evidence for s in docs_map.get(e.pmid, {}).get("panel_species", [])})
     band = evidence_band(filtered.evidence, docs_map)
     why, flags = apply_steering(band, db.count_docs_by_species(conn, tks), species_scope or topics.species_for(tks, conn))
     if not filtered.evidence:

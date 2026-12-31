@@ -100,7 +100,8 @@ def gate_draft(draft: CardDraft, docs_by_pmid: dict[str, dict]) -> tuple[CardDra
     )
     by_species: dict[str, list[str]] = {}
     for e in passed:
-        for s in docs_by_pmid.get(e.pmid, {}).get("species", []):
+        # panel_species, not species: a comparator is never support for a card.
+        for s in docs_by_pmid.get(e.pmid, {}).get("panel_species", []):
             by_species.setdefault(s, [])
             if e.pmid not in by_species[s]:
                 by_species[s].append(e.pmid)

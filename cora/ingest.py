@@ -318,15 +318,25 @@ def ingest_species(
         # both draws in place: the seeded sample indexes into the id list, so a universe
         # that gained a single PMID yields a nearly disjoint 400 and the comparator side
         # quietly doubles, moving every rate in the published table.
+        # Scoped to THIS (topic, species) pair, not to the species: mouse is a comparator
+        # in four topics and rat in all five, each with a different query and therefore a
+        # disjoint sample, so a species-wide delete wiped the previous topic's sample while
+        # `record_ingest` still marked that pair done, leaving it silently empty.
         keep = set(pmids)
         gone = [r["pmid"] for r in conn.execute(
-            "SELECT pmid FROM doc_species WHERE species_key = ?", (species.key,)).fetchall()
-            if r["pmid"] not in keep]
+            """SELECT s.pmid FROM doc_species s JOIN doc_topic t ON t.pmid = s.pmid
+               WHERE s.species_key = ? AND t.topic_key = ?""",
+            (species.key, topic.key)).fetchall() if r["pmid"] not in keep]
         if gone:
             marks = ",".join("?" * len(gone))
-            conn.execute(f"DELETE FROM doc_species WHERE species_key = ? AND pmid IN ({marks})",
-                         [species.key] + gone)
-            for table in ("findings", "doc_topic", "fulltext_section", "fulltext", "docs"):
+            # The pair's own links go first; a paper another pair still claims stays.
+            conn.execute(f"DELETE FROM doc_topic WHERE topic_key = ? AND pmid IN ({marks})",
+                         [topic.key] + gone)
+            conn.execute(
+                f"""DELETE FROM doc_species WHERE species_key = ? AND pmid IN ({marks})
+                    AND pmid NOT IN (SELECT pmid FROM doc_topic)""",
+                [species.key] + gone)
+            for table in ("findings", "fulltext_section", "fulltext", "docs"):
                 conn.execute(
                     f"DELETE FROM {table} WHERE pmid IN ({marks}) "
                     "AND pmid NOT IN (SELECT pmid FROM doc_species)", gone)

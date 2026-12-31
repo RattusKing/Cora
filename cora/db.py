@@ -295,17 +295,19 @@ def connect(path: str | Path | None = None) -> sqlite3.Connection:
 
 def _row_to_doc(r) -> dict:
     d = dict(r)
-    every = sorted((d.get("species") or "").split(",")) if d.get("species") else []
-    # `species` means "panel species this paper is evidence about". A comparative paper
-    # (a naked mole-rat/mouse comparison, and about four such papers exist on the aging
-    # corpus) is deliberately kept and is evidence about the mole-rat - but the gate, the
-    # card's evidence band, `species_scope`, the dedupe key and `generate` all read this
-    # list, and with "mouse" in it a card citing that one paper rendered "1 paper · 2
-    # species". The comparator links are kept separately rather than discarded.
     from . import config
 
-    d["species"] = [k for k in every if k not in config.CONTROL_SPECIES]
-    d["comparator_species"] = [k for k in every if k in config.CONTROL_SPECIES]
+    # `species`: every species this paper is linked to, comparators included. The
+    # extractors MUST see those - attributing a mouse paper to `mouse` is the measurement
+    # the comparator side exists to make, and filtering here once stored every comparator
+    # finding under species_key '?' and silently disabled enrichment entirely.
+    d["species"] = sorted((d.get("species") or "").split(",")) if d.get("species") else []
+    # `panel_species`: the subset a card may claim as support. The gate, the evidence
+    # band, `species_scope`, the dedupe key and `generate` read THIS, because a paper
+    # linked to both sides (a naked mole-rat/mouse comparison, four of them in the aging
+    # corpus) is evidence about the mole-rat alone and rendered "1 paper, 2 species".
+    d["panel_species"] = [k for k in d["species"] if k not in config.CONTROL_SPECIES]
+    d["comparator_species"] = [k for k in d["species"] if k in config.CONTROL_SPECIES]
     d["topics"] = sorted((d.get("topics") or "").split(",")) if d.get("topics") else []
     d["flags"] = json.loads(d["flags"]) if d.get("flags") else []
     d["pub_types"] = json.loads(d["pub_types"]) if d.get("pub_types") else None

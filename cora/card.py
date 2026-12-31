@@ -138,7 +138,7 @@ def evidence_band(passed: list[EvidenceItem], docs_by_pmid: dict[str, dict]) -> 
     pmids = {e.pmid for e in passed}
     species: set[str] = set()
     for p in pmids:
-        species.update(docs_by_pmid.get(p, {}).get("species", []))
+        species.update(docs_by_pmid.get(p, {}).get("panel_species", []))
     n_q, n_p, n_s = len(passed), len(pmids), len(species)
     if n_q == 0:
         label = "ungrounded - nothing survived the gate"

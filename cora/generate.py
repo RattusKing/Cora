@@ -48,7 +48,7 @@ def ask(
 
     # 2. Pattern: mechanical strength check, then an independent judge; one rewrite allowed.
     sources = [
-        {"pmid": e.pmid, "quote": e.quote, "species": docs_map.get(e.pmid, {}).get("species", [])}
+        {"pmid": e.pmid, "quote": e.quote, "species": docs_map.get(e.pmid, {}).get("panel_species", [])}
         for e in filtered.evidence
     ]
     if use_judge and judge is None and sources:

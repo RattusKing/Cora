@@ -503,6 +503,10 @@ def enrichment(
             hits[m]["control"].add(f["pmid"])
             ctl_species[m].add(f["species_key"])
 
+    marks = ",".join("?" * len(ctl)) if ctl else ""
+    contributing = {r["species_key"] for r in conn.execute(
+        f"SELECT DISTINCT species_key FROM doc_species WHERE species_key IN ({marks or 'NULL'})",
+        sorted(ctl))} if ctl else set()
     raw: dict[str, float] = {}
     rows: dict[str, dict] = {}
     for m in vocab:
@@ -531,8 +535,13 @@ def enrichment(
             # A 38x that rests on one comparator paper is a real difference measured
             # coarsely: at this sample size one paper either way moves it by a third.
             "imprecise": ratio is not None and b_ < 5,
-            "controls": sorted(ctl),
-            "control_names": [config.SPECIES[k].name for k in sorted(ctl) if k in config.SPECIES],
+            # The comparators that actually contributed papers, not the topic's declared
+            # list: naming a species whose pair was never ingested tells the reader the
+            # comparison rests on an animal that is not in it.
+            "controls": sorted(contributing),
+            "control_names": [config.SPECIES[k].name for k in sorted(contributing)
+                              if k in config.SPECIES],
+            "controls_declared": sorted(ctl),
             "panel_papers_with": a_, "panel_papers": n_panel,
             "control_papers_with": b_, "control_papers": n_ctl,
             "panel_rate": round(100 * a_ / n_panel, 1),
