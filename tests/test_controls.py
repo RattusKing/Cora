@@ -1852,3 +1852,19 @@ def test_setup_refetches_a_pair_whose_terms_changed(monkeypatch, tmp_path, fresh
     fresh.execute("UPDATE ingest_state SET query = 'old terms' WHERE species_key = 'mouse'"); fresh.commit()
     run(fresh, **go)
     assert asked[2:] == [ingest.build_query(config.SPECIES["mouse"], topics.BUILTIN["aging"])]
+
+
+def test_a_pair_the_recheck_skipped_is_not_reported_or_dated_as_checked(monkeypatch, tmp_path, fresh):
+    from cora import ingest, recheck
+
+    monkeypatch.setattr(config, "MANIFEST_PATH", tmp_path / "manifest.json")
+    quiet = dict(search_fn=lambda q: ["a"], fetch_fn=_fetch, log=lambda *a: None)
+    ingest.ingest_all(fresh, pairs=[("aging", "hydra"), ("aging", "naked_mole_rat")], **quiet)
+    fresh.execute("UPDATE ingest_state SET query = 'old terms' WHERE species_key = 'hydra'"); fresh.commit()
+    monkeypatch.setattr(db, "today", lambda: "2099-01-01")
+    report = recheck.run(fresh, species_keys=["hydra", "naked_mole_rat"], topic_keys=["aging"], **quiet)
+    assert list(report.species) == ["aging/naked_mole_rat"] and report.stale_terms == {"aging": ["hydra"]}
+    text = recheck.render_report(report, {})
+    assert "1 topic/species pair " in text and "hydra was last fetched, so NOT re-checked" in text
+    dated = {k: v["updated"] for k, v in ingest.load_manifest()["pairs"].items()}
+    assert dated["aging/naked_mole_rat"] == "2099-01-01" != dated["aging/hydra"]

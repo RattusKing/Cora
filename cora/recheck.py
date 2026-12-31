@@ -125,6 +125,15 @@ def run(
         # reads as "nothing new", which is the opposite of "I looked at nothing".
         log(f"[recheck] no topic/species pairs: {', '.join(species_keys or ['(all)'])}"
             f" is not in the panel of {', '.join(topic_keys)} - nothing was checked")
+    # Every species of the topic, comparators included: re-fetching only the panel would leave
+    # the two sides of the comparison collected by different searches.
+    stale: dict[str, list[str]] = {}
+    for tk, sk in ingest.changed_terms(conn, topics.pairs(topic_keys, None, conn)):
+        stale.setdefault(tk, []).append(sk)
+
+    # Left out entirely, not recorded as "0 new": PubMed is not asked about them, so they must
+    # not be counted as checked or get today's date in the manifest.
+    pairs = [(tk, sk) for tk, sk in pairs if sk not in stale.get(tk, [])]
     manifest = ingest.load_manifest() or ingest._empty_manifest()
     manifest.setdefault("pairs", {})
     per_pair: dict[str, dict] = {}
@@ -168,12 +177,6 @@ def run(
         f for f in found
         if db.add_card_update(conn, f.card_id, f.pmid, "source flag: " + ", ".join(f.flags))
     ]
-
-    # Every species of the topic, comparators included: re-fetching only the panel would leave
-    # the two sides of the comparison collected by different searches.
-    stale: dict[str, list[str]] = {}
-    for tk, sk in ingest.changed_terms(conn, topics.pairs(topic_keys, None, conn)):
-        stale.setdefault(tk, []).append(sk)
 
     report = Report(
         date=db.today(),
