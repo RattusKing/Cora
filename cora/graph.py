@@ -32,7 +32,7 @@ from typing import Literal, Protocol
 
 from pydantic import BaseModel, Field
 
-from . import config, db
+from . import config, db, stats
 from .card import EvidenceItem
 from .gate import _SENT_END, check_item
 
@@ -336,7 +336,10 @@ def build(
     extractor = extractor or LexiconExtractor()
     tks = topics_mod.resolve(topic_keys, conn)
     registry = topics_mod.all_topics(conn)
-    docs = db.get_docs(conn, species_keys, tks)
+    # Comparators included: the enrichment test needs findings on both sides, and a
+    # comparator's findings are safe in this table because `converge` filters support to
+    # the panel - a mouse paper can never become a species supporting a mechanism.
+    docs = db.get_docs(conn, species_keys, tks, include_controls=True)
     scope_vocab = topics_mod.mechanisms_for(tks, conn)
     # Rebuild exactly what this run can write: the in-scope papers, and within them only the
     # mechanisms of the topics in scope. Deleting every row for a paper would throw away the
@@ -411,6 +414,161 @@ def _lineage(species_key: str, rank: str = "class") -> str:
     return table.get(species_key) or species_key
 
 
+def _not_compared(reason: str) -> dict:
+    """An enrichment result that is honestly absent.
+
+    An enrichment number with no comparison is not a weaker number, it is not a number,
+    so callers get an empty `rows` and a reason to print rather than something to round.
+    """
+    return {"rows": {}, "unavailable": reason}
+
+
+def enrichment(
+    conn,
+    topic_keys: list[str],
+    extractor: str | None = None,
+    min_tier: str = "mention",
+) -> dict:
+    """How much more often each mechanism appears in the panel than in its comparators.
+
+    Breadth across a panel is close to uninformative on its own. Measured on the aging
+    corpus, fourteen of eighteen mechanisms appear in EVERY ordinary-lifespan comparator
+    too, which is why the lineage permutation test returns p around 0.5 for everything:
+    its null is already saturated, so the test cannot discriminate and "nothing beats
+    chance" is a dead statistic rather than a biological result.
+
+    What does carry signal is the rate. The unit is the paper, not the finding: a
+    mechanism counts once per paper that mentions it, so a single heavily-studied paper
+    cannot inflate a rate. Significance is Fisher's exact test on the 2x2 table of
+    papers-mentioning against papers-not, and because a topic tests its whole vocabulary
+    at once the p-values are Benjamini-Hochberg adjusted - an unadjusted 0.05 across
+    eighteen mechanisms is how a tool manufactures a discovery per run.
+
+    Returns {} when the topics have no comparators or no comparator papers are stored:
+    an enrichment number without a comparison is not a weaker number, it is not a number.
+    """
+    from . import topics as topics_mod
+
+    panel = set(topics_mod.species_for(topic_keys, conn))
+    ctl = set(topics_mod.controls_for(topic_keys, conn))
+    vocab = list(topics_mod.mechanisms_for(topic_keys, conn))
+    # One instrument on both sides. If the panel were read by the model extractor and the
+    # comparators by the lexicon, every mechanism the model catches and the lexicon misses
+    # would show up as enrichment - an artefact of the instrument, reported as biology.
+    extractor = extractor or LexiconExtractor.name
+    if not vocab:
+        return _not_compared("this topic has no mechanism vocabulary")
+    if not ctl:
+        return _not_compared(
+            "this topic has no comparator species, so there is nothing to compare the panel "
+            "against (see `controls` on the topic)"
+        )
+
+    # Which papers belong to each side. A paper linked to both (a mole-rat/mouse
+    # comparison) is a PANEL paper: it is about the animal with the trait, and counting
+    # it as background would subtract the comparative literature from the signal.
+    sides: dict[str, set[str]] = {"panel": set(), "control": set()}
+    marks = ",".join("?" * len(topic_keys))
+    for r in conn.execute(
+        f"""SELECT ds.pmid, ds.species_key FROM doc_species ds
+            WHERE ds.pmid IN (SELECT pmid FROM doc_topic WHERE topic_key IN ({marks}))""",
+        list(topic_keys),
+    ):
+        if r["species_key"] in panel:
+            sides["panel"].add(r["pmid"])
+        elif r["species_key"] in ctl:
+            sides["control"].add(r["pmid"])
+    sides["control"] -= sides["panel"]
+    n_panel, n_ctl = len(sides["panel"]), len(sides["control"])
+    if not n_panel:
+        return _not_compared("no panel papers are stored for this topic yet")
+    if not n_ctl:
+        return _not_compared(
+            f"no comparator papers are stored yet - run `cora ingest --topic "
+            f"{topic_keys[0]} --species {sorted(ctl)[0]}` (and the other comparators)"
+        )
+
+    min_rank = TIER_RANK[min_tier]
+    hits: dict[str, dict[str, set[str]]] = {m: {"panel": set(), "control": set()} for m in vocab}
+    ctl_species: dict[str, set[str]] = defaultdict(set)
+    for f in _load_findings(conn, extractor, topic_keys):
+        m = f["mechanism"]
+        if m not in hits or f["tier"] == "tested_negative":
+            continue
+        if f["evidence_type"] != "review" and TIER_RANK.get(f["tier"], 0) < min_rank:
+            continue
+        if f["pmid"] in sides["panel"] and f["species_key"] in panel:
+            hits[m]["panel"].add(f["pmid"])
+        elif f["pmid"] in sides["control"] and f["species_key"] in ctl:
+            hits[m]["control"].add(f["pmid"])
+            ctl_species[m].add(f["species_key"])
+
+    raw: dict[str, float] = {}
+    rows: dict[str, dict] = {}
+    for m in vocab:
+        a_, b_ = len(hits[m]["panel"]), len(hits[m]["control"])
+        r_panel, r_ctl = a_ / n_panel, b_ / n_ctl
+        # Three cases, because one formula cannot serve all three honestly.
+        #  - Absent from both sides: there is no rate ratio. Adding a pseudo-count here
+        #    imports the ratio of the two corpus SIZES and reports it as biology - a
+        #    mechanism nobody has mentioned came out at 1.96x purely because the
+        #    comparator corpus is twice the panel.
+        #  - Absent from the comparators only: the ratio is unbounded, so the number is a
+        #    lower bound and is labelled as one, using half a paper as the detection floor.
+        #  - Otherwise: the plain ratio of two measured rates, unsmoothed.
+        if not a_ and not b_:
+            ratio, bound, direction = None, "", "absent"
+        elif not b_:
+            ratio, bound = r_panel / (0.5 / n_ctl), "at least"
+            direction = "over"
+        else:
+            ratio, bound = r_panel / r_ctl, ""
+            direction = "over" if r_panel > r_ctl else ("under" if r_panel < r_ctl else "equal")
+        raw[m] = stats.fisher_exact(a_, n_panel - a_, b_, n_ctl - b_)
+        rows[m] = {
+            "mechanism": m,
+            "bound": bound,
+            "controls": sorted(ctl),
+            "control_names": [config.SPECIES[k].name for k in sorted(ctl) if k in config.SPECIES],
+            "panel_papers_with": a_, "panel_papers": n_panel,
+            "control_papers_with": b_, "control_papers": n_ctl,
+            "panel_rate": round(100 * a_ / n_panel, 1),
+            "control_rate": round(100 * b_ / n_ctl, 1),
+            "enrichment": None if ratio is None else round(ratio, 2),
+            "direction": direction,
+            "p": round(raw[m], 5),
+            "control_species_with": sorted(ctl_species[m]),
+            "n_control_species_with": len(ctl_species[m]),
+        }
+    q = stats.benjamini_hochberg(raw)
+    notes = [t.control_note for t in
+             (topics_mod.all_topics(conn)[k] for k in topic_keys) if t.control_note]
+    for m, row in rows.items():
+        row["q"] = q[m]
+        row["control_notes"] = notes
+    if not any(r["control_papers_with"] for r in rows.values()):
+        # Every comparator rate zero is a pipeline failure, not a discovery: comparator
+        # papers are stored but carry no findings, so the graph was built before they
+        # arrived. Reporting 100x enrichment on eighteen mechanisms at once would be a
+        # spectacular false result, and this is exactly how it would have shipped.
+        return _not_compared(
+            f"{n_ctl} comparator papers are stored but none carries a finding from "
+            f"{extractor!r} - run `cora graph build` to extract them"
+        )
+    return {
+        "rows": rows,
+        "extractor": extractor,
+        "panel_papers": n_panel,
+        "control_papers": n_ctl,
+        "controls": sorted(ctl),
+        "control_reasons": {k: config.SPECIES[k].control_reason for k in sorted(ctl) if k in config.SPECIES},
+        "control_notes": [t.control_note for t in
+                          (topics_mod.all_topics(conn)[k] for k in topic_keys) if t.control_note],
+        "tests": len(vocab),
+        "unit": "papers mentioning the mechanism, counted once per paper",
+    }
+
+
 def converge(
     conn,
     min_tier: str = "mention",
@@ -438,6 +596,10 @@ def converge(
     ]
     docs_per_species = db.count_docs_by_species(conn, tks)
     min_rank = TIER_RANK[min_tier]
+    # Not `extractor`: enrichment needs one instrument on both sides, and the comparator
+    # papers are only ever read by the lexicon. A card's evidence can come from the model;
+    # a rate comparison cannot mix the two.
+    enr = enrichment(conn, tks, min_tier=min_tier)
 
     support: dict[str, dict[str, dict]] = defaultdict(lambda: defaultdict(lambda: {"primary": set(), "review": set(), "negative": set(), "directions": Counter(), "best": None}))
     positives: list[tuple[str, str]] = []  # (mechanism, species) for primary positive findings, one per finding
@@ -517,6 +679,12 @@ def converge(
                 "lineage_proxy": f"taxonomic {rank} (coarse; no species tree yet)",
                 "topics": tks,
                 "panel_lineages": len({_lineage(s, rank) for s in panel}),
+                "panel_species": len(panel),
+                # None when the topic has no comparators stored yet. Callers must say
+                # "not compared" rather than print a bare breadth count as if it meant
+                # something: on a saturated panel it does not.
+                "enrichment": enr["rows"].get(mech),
+                "enrichment_unavailable": enr.get("unavailable"),
             }
         )
     rows.sort(key=lambda r: (-r["n_lineages"], r["p_perm"] if r["p_perm"] is not None else 1.0, -r["n_primary_findings"]))
@@ -567,6 +735,61 @@ def card_convergence(conn, pattern: str, rows: list[dict] | None = None, topic_k
     return out
 
 
+def render_enrichment(rows: list[dict], width: int = 96) -> str:
+    """The enrichment table: how much more often each mechanism appears than in comparators.
+
+    This leads the report because it is the statistic that survived its own control
+    experiment. Breadth across lineages is printed below it for reference, not as the
+    headline, because on a saturated panel breadth cannot discriminate.
+    """
+    enr = [r for r in rows if r.get("enrichment")]
+    if not enr:
+        reason = next((r.get("enrichment_unavailable") for r in rows
+                       if r.get("enrichment_unavailable")), None)
+        return f"not compared against anything: {reason}" if reason else ""
+    n_panel = enr[0]["enrichment"]["panel_papers"]
+    n_ctl = enr[0]["enrichment"]["control_papers"]
+    names = ", ".join(config.SPECIES[k].name if k in config.SPECIES else k
+                      for k in enr[0]["enrichment"].get("controls", []))
+    out = [
+        f"enrichment: {n_panel} panel papers vs {n_ctl} comparator papers ({names})",
+        f"{'mechanism':<22}{'panel%':>8}{'ctl%':>7}{'enrich':>9}{'q':>8}{'species':>9}{'lin':>5}",
+    ]
+    absent = [r for r in enr if r["enrichment"]["enrichment"] is None]
+    measured = [r for r in enr if r["enrichment"]["enrichment"] is not None]
+    ranked = sorted(measured, key=lambda r: -r["enrichment"]["enrichment"])
+    over = [r for r in ranked if r["enrichment"]["enrichment"] >= 1]
+    under = [r for r in ranked if r["enrichment"]["enrichment"] < 1]
+
+    def line(r: dict) -> str:
+        e = r["enrichment"]
+        n_sp = r["n_species"]
+        # A mechanism found in ONE species is not convergence however enriched it is: the
+        # naked mole-rat's hyaluronan is a famous single-species result, and printing 20x
+        # beside it without this would read as a cross-species pattern.
+        flag = "  one species only" if n_sp == 1 else ("" if e["q"] < 0.05 else "  n.s.")
+        shown = f"{e['enrichment']:.2f}x" if e["bound"] != "at least" else f">={e['enrichment']:.1f}x"
+        return (f"{r['mechanism']:<22}{e['panel_rate']:>8.1f}{e['control_rate']:>7.1f}"
+                f"{shown:>9}{e['q']:>8.3f}{n_sp:>7}/{r.get('panel_species') or n_sp:<2}"
+                f"{r['n_lineages']:>4}{flag}")
+
+    out += [line(r) for r in over]
+    if under:
+        out.append("--- under-represented: present, but MORE common in ordinary animals ---")
+        out += [line(r) for r in under]
+    if absent:
+        out.append(f"not mentioned on either side (no rate to compare): "
+                   f"{', '.join(r['mechanism'] for r in absent)}")
+    out.append("q = Benjamini-Hochberg adjusted across this topic's mechanisms; a mechanism is "
+               "counted once per paper")
+    import textwrap
+
+    for note in enr[0]["enrichment"].get("control_notes", []):
+        body = textwrap.wrap(re.sub(r"\s+", " ", note), max(40, width - 9)) or [""]
+        out.append("caveat:  " + "\n         ".join(body))
+    return "\n".join(out)
+
+
 def render_convergence(rows: list[dict], min_lineages: int = 2) -> str:
     shown = [r for r in rows if r["n_lineages"] >= min_lineages]
     # A panel that holds only one lineage (every cancer-resistance species is a mammal)
@@ -594,4 +817,10 @@ def render_convergence(rows: list[dict], min_lineages: int = 2) -> str:
     if not shown:
         lines.append(f"(no mechanism reaches {min_lineages} lineages)")
     lines.append(f"lineage = {rows[0]['lineage_proxy'] if rows else 'taxonomic class (coarse; no species tree yet)'}; p_perm = permutation null over shuffled mechanism labels; primary counts exclude reviews")
+    if rows and any(r.get("enrichment") for r in rows):
+        lines.append(
+            "breadth is reference only: nearly every mechanism reaches the whole panel, so this "
+            "test's null is saturated and p_perm sits near 0.5 whatever the biology. Read the "
+            "enrichment table above it."
+        )
     return "\n".join(lines)

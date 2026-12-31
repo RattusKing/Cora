@@ -201,9 +201,26 @@ def render_tight(card: Card, docs_by_pmid: dict[str, dict]) -> str:
         lines.append(f"  vs      PMID {card.draft.nearest_prior_pmid}: {card.draft.nearest_prior_note}")
     lines.append(f"  band    {card.evidence_band.label}")
     for cv in (card.convergence or [])[:2]:
-        p = f" · p_perm {cv['p_perm']:.2f}" if cv.get("p_perm") is not None else ""
         neg = f" · {cv['n_negative']} negative" if cv.get("n_negative") else ""
-        lines.append(f"  conv    {cv['label']}: {cv['n_species']} species · {cv['n_lineages']} lineages ({', '.join(cv['lineages'])}){p}{neg}")
+        lines.append(f"  conv    {cv['label']}: {cv['n_species']} species · {cv['n_lineages']} lineages ({', '.join(cv['lineages'])}){neg}")
+        # The enrichment, not the permutation p: on a saturated panel p_perm sits near 0.5
+        # for every mechanism, and printing it beside a claim reads as a tested null.
+        e = cv.get("enrichment")
+        if e:
+            names = ", ".join(e.get("control_names") or e.get("controls") or [])
+            sig = "" if e["q"] < 0.05 else " · not significant"
+            only = " · ONE species, so not convergence" if cv.get("n_species") == 1 else ""
+            if e["enrichment"] is None:
+                lines.append(f"  vs ctl  not mentioned in {names} either, so there is no rate to compare")
+                continue
+            lines.append(
+                f"  vs ctl  {'at least ' if e['bound'] else ''}{e['enrichment']:g}x "
+                f"{'more' if e['direction'] == 'over' else 'LESS'} "
+                f"common than in {names} ({e['panel_rate']}% vs {e['control_rate']}% of papers, "
+                f"q={e['q']:.3f}){sig}{only}"
+            )
+        elif cv.get("enrichment_unavailable"):
+            lines.append(f"  vs ctl  not compared: {cv['enrichment_unavailable']}")
     pc = card.pattern_check
     if pc is not None:
         if pc.passed:

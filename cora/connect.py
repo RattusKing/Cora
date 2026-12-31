@@ -735,6 +735,7 @@ def convergence(conn, topic_keys: list[str] | None = None, min_lineages: int = 2
     return {
         "topics": tks,
         "rows": [r for r in rows if r["n_lineages"] >= min_lineages],
+        "enrichment": graph.render_enrichment(rows),
         "text": graph.render_convergence(rows, min_lineages=min_lineages),
         "note": "computed by Cora from gate-verified findings; p_perm is a permutation null, "
                 "and a high p means the mechanism's spread across lineages is unremarkable",

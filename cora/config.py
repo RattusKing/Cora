@@ -51,6 +51,11 @@ class Species:
     taxid: int | None = None
     class_: str = ""  # taxonomic class - the default lineage proxy
     phylum: str = ""  # taxonomic phylum - the coarse proxy for panels spanning phyla
+    # A comparator, not a panel member: an animal WITHOUT the trait a topic is about.
+    # Its papers are background for the enrichment test and are never evidence for a card,
+    # never counted as a species supporting a mechanism, and never a lineage.
+    control: bool = False
+    control_reason: str = ""  # why this animal is a fair comparator - the reader judges it
 
 
 TA = "[Title/Abstract]"
@@ -283,6 +288,71 @@ SPECIES: dict[str, Species] = {
     ),
 }
 
+# --- control species: comparators without the trait ----------------------------------
+#
+# Cora's claim is that a mechanism recurs across unrelated animals that HAVE some trait.
+# That is only informative next to animals that do not. Measured on the aging corpus,
+# fourteen of eighteen mechanisms turn up in every ordinary-lifespan species too, so
+# breadth alone says more about what biologists study than about what makes an animal
+# unusual - which is why the lineage permutation test returns p around 0.5 for everything.
+#
+# A control species is never a panel species in any topic (a test enforces this), so the
+# two sets cannot be confused. Each carries the reason it is a fair comparator, because
+# the honesty of an enrichment number rests entirely on that choice and the reader has to
+# be able to disagree with it.
+CONTROLS: dict[str, Species] = {
+    "mouse": Species(
+        key="mouse", name="house mouse", binomial="Mus musculus", taxid=10090,
+        query=_or("Mus musculus", "house mouse", "mice", "murine"),
+        class_="Mammalia", phylum="Chordata", control=True,
+        control_reason="The default mammalian model: ~3-year lifespan, cancer-prone, scars "
+                       "rather than regenerating. The animal most aging claims are measured against.",
+    ),
+    "rat": Species(
+        key="rat", name="brown rat", binomial="Rattus norvegicus", taxid=10116,
+        query=_or("Rattus norvegicus", "brown rat", "rats", "Wistar", "Sprague-Dawley"),
+        class_="Mammalia", phylum="Chordata", control=True,
+        control_reason="~3-year lifespan, cancer-prone, no torpor, and the standard model for "
+                       "disuse muscle and bone loss - the contrast hibernators are interesting against.",
+    ),
+    "fruit_fly": Species(
+        key="fruit_fly", name="fruit fly", binomial="Drosophila melanogaster", taxid=7227,
+        query=_or("Drosophila melanogaster", "fruit fly", "Drosophila"),
+        class_="Insecta", phylum="Arthropoda", control=True,
+        control_reason="Weeks-long lifespan, and an invertebrate - so the aging comparison is "
+                       "not made only against mammals.",
+    ),
+    "chicken": Species(
+        key="chicken", name="chicken", binomial="Gallus gallus", taxid=9031,
+        query=_or("Gallus gallus", "chicken", "chickens", "chick embryo"),
+        class_="Aves", phylum="Chordata", control=True,
+        control_reason="A classic developmental model whose limbs do NOT regenerate after the "
+                       "embryonic stage - the contrast an axolotl limb is interesting against.",
+    ),
+    "dog": Species(
+        key="dog", name="domestic dog", binomial="Canis lupus familiaris", taxid=9615,
+        query=_or("Canis familiaris", "Canis lupus familiaris", "domestic dog", "dogs", "canine"),
+        class_="Mammalia", phylum="Chordata", control=True,
+        control_reason="Among the highest cancer incidence of any mammal (roughly a quarter of "
+                       "deaths), and does not hibernate.",
+    ),
+    "rainbow_trout": Species(
+        key="rainbow_trout", name="rainbow trout", binomial="Oncorhynchus mykiss", taxid=8022,
+        query=_or("Oncorhynchus mykiss", "rainbow trout"),
+        class_="Actinopteri", phylum="Chordata", control=True,
+        control_reason="A cold-water fish intolerant of low oxygen - the contrast a crucian carp "
+                       "surviving months of anoxia is interesting against.",
+    ),
+    "pig": Species(
+        key="pig", name="domestic pig", binomial="Sus scrofa", taxid=9823,
+        query=_or("Sus scrofa", "domestic pig", "pigs", "porcine", "swine"),
+        class_="Mammalia", phylum="Chordata", control=True,
+        control_reason="A large non-hibernating mammal, and the usual large-animal model for "
+                       "organ preservation - the application hibernation claims are aimed at.",
+    ),
+}
+SPECIES.update(CONTROLS)
+
 # The aging panel, kept as a named list: it is the corpus every published Cora number so
 # far was measured on. Which species are actually in play comes from the enabled topics
 # (cora/topics.py), not from this file.
@@ -299,9 +369,19 @@ ANAGE_URL = "https://genomics.senescence.info/species/dataset.zip"
 # Coarse lineage proxy for convergence until a species tree is loaded: a taxonomic rank.
 # Two mammals are ONE lineage at class rank; that is the point. A topic picks its rank
 # (cora/topics.py); these maps are the lookup.
+CONTROL_SPECIES: frozenset[str] = frozenset(k for k, sp in SPECIES.items() if sp.control)
+PANEL_SPECIES: frozenset[str] = frozenset(k for k, sp in SPECIES.items() if not sp.control)
+
 SPECIES_CLASS: dict[str, str] = {k: sp.class_ for k, sp in SPECIES.items()}
 SPECIES_PHYLUM: dict[str, str] = {k: sp.phylum for k, sp in SPECIES.items()}
 GRAPH_PERMUTATIONS = int(os.environ.get("CORA_GRAPH_PERMUTATIONS", "200"))
+
+# How many papers to store per comparator species. Mouse crossed with the aging terms is
+# tens of thousands against a panel of a few hundred, so comparators are sampled rather
+# than fetched whole. 400 per species puts a few hundredths of a percent of sampling noise
+# on a rate, which is far below the effect sizes worth reporting (cancer resistance came
+# out around 14x), while keeping a full comparator fetch to a couple of minutes.
+CONTROL_SAMPLE = int(os.environ.get("CORA_CONTROL_SAMPLE", "400"))
 
 # --- paths ---------------------------------------------------------------
 DATA_DIR = Path(os.environ.get("CORA_DATA_DIR", "data"))

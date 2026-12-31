@@ -112,7 +112,12 @@ def run(
 ) -> Report:
     topic_keys = topics.resolve(topic_keys, conn)
     registry = topics.all_topics(conn)
-    pairs = topics.pairs(topic_keys, species_keys, conn)
+    # Comparators are deliberately left out. A comparator corpus is a seeded random
+    # SAMPLE of a literature far larger than the panel; topping it up with whatever is new
+    # each week would grow it without bound and tilt it toward recent work - which is the
+    # recency bias the sampling exists to remove. Re-sample it explicitly instead, with
+    # `cora ingest --topic <t> --species <comparator>`.
+    pairs = topics.pairs(topic_keys, species_keys, conn, controls=False)
     if not pairs:
         # e.g. `cora recheck --species elephant` while only aging is enabled. Silence here
         # reads as "nothing new", which is the opposite of "I looked at nothing".

@@ -309,7 +309,10 @@ def create_app(db_path: str | None = None, recheck_runner=None) -> FastAPI:
         except topics.TopicError as e:
             c.close()
             raise HTTPException(status_code=400, detail=str(e))
-        out = {"rows": [r for r in rows if r["n_lineages"] >= min_lineages], "text": graph.render_convergence(rows, min_lineages=min_lineages), "findings": graph.findings_count(c)}
+        out = {"rows": [r for r in rows if r["n_lineages"] >= min_lineages],
+               "enrichment_text": graph.render_enrichment(rows),
+               "text": graph.render_convergence(rows, min_lineages=min_lineages),
+               "findings": graph.findings_count(c)}
         c.close()
         return out
 

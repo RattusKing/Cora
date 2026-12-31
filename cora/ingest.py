@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import json
+import random
 import time
 import urllib.parse
 import urllib.request
@@ -198,11 +199,27 @@ def ingest_species(
     log=print,
     search_fn=None,
     fetch_fn=None,
+    sample: int | None = None,
+    seed: int = 7,
 ) -> dict:
-    """Fetch, snapshot, parse and store every abstract for one (topic, species) pair."""
+    """Fetch, snapshot, parse and store every abstract for one (topic, species) pair.
+
+    `sample` caps how many papers are stored, and is how comparators are kept to a
+    workable size: mouse crossed with the aging terms is tens of thousands of papers
+    against a panel of a few hundred. The sample is drawn UNIFORMLY AT RANDOM from the
+    whole matching set, with a fixed seed, rather than by taking the first N. PubMed
+    returns newest first, so the first N is a sample of current research fashion - and
+    research fashion is exactly the confound an enrichment number has to survive.
+    """
     term = build_query(species, topic)
     tag = _snapshot_tag(topic.key, species.key)
     pmids = search_fn(term) if search_fn else esearch(term, retmax=retmax)
+    total = len(pmids)
+    sampled_from = 0
+    if sample is not None and total > sample:
+        sampled_from = total
+        pmids = sorted(random.Random(f"{seed}:{topic.key}:{species.key}").sample(pmids, sample))
+        log(f"[{tag}] {total} PMIDs, sampling {sample} at random (seed {seed})")
     log(f"[{tag}] {len(pmids)} PMIDs for: {term}")
     docs = (fetch_fn or fetch_docs)(pmids, tag, log=log) if pmids else []
     for d in docs:
@@ -212,6 +229,7 @@ def ingest_species(
     return {
         "topic": topic.key, "species": species.key, "query": term, "pmids": pmids,
         "stored": len(docs), "dropped_no_abstract": len(pmids) - len(docs), "date": db.today(),
+        "control": species.control, "sampled_from": sampled_from, "sample": sample,
     }
 
 
@@ -223,25 +241,29 @@ def ingest_all(
     fetch_fn=None,
     topic_keys: list[str] | None = None,
     pairs: list[tuple[str, str]] | None = None,
+    controls: bool = True,
 ) -> list[dict]:
     """Ingest a set of (topic, species) pairs.
 
-    `pairs` is explicit; otherwise the pairs are every species of every given topic,
-    optionally narrowed to `species_keys`.
+    `pairs` is explicit; otherwise the pairs are every species of every given topic
+    (comparators included unless `controls=False`), optionally narrowed to `species_keys`.
     """
     registry = topics.all_topics(conn)
     if pairs is None:
         tks = topics.resolve(topic_keys, conn)
-        pairs = topics.pairs(tks, species_keys, conn)
+        pairs = topics.pairs(tks, species_keys, conn, controls=controls)
     results = []
     manifest = load_manifest() or _empty_manifest()
     manifest.setdefault("pairs", {})
     for tk, sk in pairs:
-        r = ingest_species(conn, config.SPECIES[sk], registry[tk], log=log, search_fn=search_fn, fetch_fn=fetch_fn)
+        sp = config.SPECIES[sk]
+        r = ingest_species(conn, sp, registry[tk], log=log, search_fn=search_fn, fetch_fn=fetch_fn,
+                           sample=config.CONTROL_SAMPLE if sp.control else None)
         results.append(r)
         manifest["pairs"][pair_id(tk, sk)] = {
             "topic": tk, "species": sk, "query": r["query"], "date": r["date"], "updated": r["date"],
             "n_pmids": len(r["pmids"]), "stored": r["stored"], "pmids": r["pmids"],
+            "control": r.get("control", False), "sampled_from": r.get("sampled_from", 0),
         }
     stored = sum(r["stored"] for r in results)
     manifest.setdefault("runs", []).append(

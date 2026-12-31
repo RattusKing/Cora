@@ -441,7 +441,35 @@ def cmd_species(args):
         print("AnAge not loaded yet - run `cora anage` to fetch lifespan records (docs counts below are still real)")
     print(f"topics: {', '.join(tks)}")
     print(anage.render_summary(anage.panel_summary(conn, topic_keys=tks)))
+    _print_comparators(conn, tks)
     conn.close()
+
+
+def _print_comparators(conn, tks: list[str]) -> None:
+    """The other half of the panel: the animals it is measured against.
+
+    Shown here because a panel on its own cannot answer Cora's question. Measured on the
+    aging corpus, fourteen of eighteen mechanisms appear in every ordinary-lifespan
+    species too, so what the panel is compared against is not a footnote.
+    """
+    from . import config, db, topics as topics_mod
+
+    ctl = topics_mod.controls_for(tks, conn)
+    if not ctl:
+        print("\ncomparators: none for these topics - their enrichment cannot be computed")
+        return
+    print("\ncomparators (animals WITHOUT the trait; counted, never quoted as evidence)")
+    for key in ctl:
+        sp = config.SPECIES[key]
+        n = db.count_control_docs(conn, tks) and conn.execute(
+            "SELECT COUNT(DISTINCT pmid) AS n FROM doc_species WHERE species_key = ?", (key,)
+        ).fetchone()["n"]
+        print(f"  {sp.name:<16}{n or 0:>6} papers  {sp.control_reason}")
+    missing = [k for k in ctl if not conn.execute(
+        "SELECT 1 FROM doc_species WHERE species_key = ? LIMIT 1", (k,)).fetchone()]
+    if missing:
+        print(f"  not fetched yet: {', '.join(missing)} - run "
+              f"`cora ingest --topic {tks[0]} --species {missing[0]}`")
 
 
 def cmd_graph(args):
@@ -466,6 +494,10 @@ def cmd_graph(args):
         if graph.findings_count(conn) == 0:
             sys.exit("no findings yet - run `cora graph build` first")
         rows = graph.converge(conn, min_tier=args.min_tier, perms=args.perms, extractor=args.extractor, topic_keys=_topics_or_exit(conn, args.topic))
+        enr = graph.render_enrichment(rows)
+        if enr:
+            print(enr)
+            print()
         print(graph.render_convergence(rows, min_lineages=args.min_lineages))
     elif args.graph_cmd == "show":
         rows = graph.mechanism_detail(conn, args.mechanism, extractor=args.extractor, topic_keys=_topics_or_exit(conn, args.topic))

@@ -1,0 +1,346 @@
+"""Comparator panels and the enrichment test.
+
+The experiment that motivated this: run Cora's own pipeline over ordinary-lifespan
+species and fourteen of eighteen mechanisms turn up in every one of them. Breadth across
+a panel therefore says more about what biologists study than about what makes an animal
+unusual, which is why the lineage permutation test returns p near 0.5 for everything -
+its null is saturated. What carries signal is the RATE difference, and that needs
+something to compare against.
+
+Two things are being protected here. The statistic has to be right, and a comparator
+paper must never become evidence for a card: a mouse paper cited as evidence about a
+bowhead whale is the worst failure this feature could produce.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from cora import config, db, graph, stats, topics
+
+
+# --- the registries ------------------------------------------------------------------
+
+def test_a_comparator_is_never_a_panel_species():
+    """The invariant the whole design rests on. If a species were both, the enrichment
+    test would compare a panel against itself and report 1.0x as a finding."""
+    for key, topic in topics.BUILTIN.items():
+        both = set(topic.species) & set(topic.controls)
+        assert not both, f"{key}: {both} is both panel and comparator"
+        assert not (set(topic.species) & config.CONTROL_SPECIES), \
+            f"{key}: a comparator species is in the panel"
+        assert all(c in config.CONTROL_SPECIES for c in topic.controls), \
+            f"{key}: a panel species is being used as a comparator"
+
+
+def test_every_built_in_topic_has_comparators_and_says_what_they_cannot_settle():
+    for key, topic in topics.BUILTIN.items():
+        assert topic.controls, f"{key} has nothing to compare its panel against"
+        assert topic.control_note.strip(), f"{key} does not say what its comparison cannot settle"
+
+
+def test_every_comparator_records_why_it_is_a_fair_comparison():
+    """An enrichment number is only as honest as the comparator choice, and the reader
+    has to be able to disagree with it."""
+    for key in sorted(config.CONTROL_SPECIES):
+        sp = config.SPECIES[key]
+        assert sp.control and len(sp.control_reason) > 40, f"{key} has no stated reason"
+
+
+def test_a_custom_topic_cannot_confuse_the_two_sets():
+    with pytest.raises(topics.TopicError, match="not comparator species"):
+        topics.custom_topic("t_a", "A", "Q?", "terms*", ["hydra"], ["dna_repair"],
+                            controls=["naked_mole_rat"])
+    with pytest.raises(topics.TopicError, match="cannot be in a panel"):
+        topics.custom_topic("t_b", "B", "Q?", "terms*", ["mouse"], ["dna_repair"])
+    t = topics.custom_topic("t_c", "C", "Q?", "terms*", ["hydra"], ["dna_repair"],
+                            controls=["mouse"], control_note="why")
+    assert topics.from_json(topics.to_json(t)).controls == ("mouse",)
+
+
+# --- the statistics ------------------------------------------------------------------
+
+def test_fisher_matches_published_values():
+    """Checked against worked examples rather than another implementation, because the
+    point of writing it out was not to depend on one."""
+    assert round(stats.fisher_exact(3, 1, 1, 3), 4) == 0.4857        # Fisher's tea tasting
+    assert round(stats.fisher_exact(10, 2, 3, 15), 6) == 0.000537    # R fisher.test
+    assert round(stats.fisher_exact(1, 9, 11, 3), 4) == 0.0028
+    assert stats.fisher_exact(5, 5, 5, 5) == 1.0                     # no association
+    for degenerate in [(0, 0, 0, 0), (0, 0, 5, 5), (5, 5, 0, 0), (0, 5, 0, 5)]:
+        assert stats.fisher_exact(*degenerate) == 1.0
+    with pytest.raises(ValueError):
+        stats.fisher_exact(-1, 2, 3, 4)
+
+
+def test_benjamini_hochberg_is_monotone_and_matches_the_worked_example():
+    q = stats.benjamini_hochberg({"a": 0.001, "b": 0.008, "c": 0.039, "d": 0.041,
+                                  "e": 0.042, "f": 0.06, "g": 0.074, "h": 0.205})
+    assert q["a"] == 0.008 and q["b"] == 0.032 and q["h"] == 0.205
+    ordered = [q[k] for k in "abcdefgh"]
+    assert ordered == sorted(ordered), "a q-value must never beat a more significant one"
+    assert all(v <= 1.0 for v in q.values())
+    assert stats.benjamini_hochberg({}) == {}
+
+
+def test_correction_is_applied_across_the_whole_vocabulary():
+    """Eighteen mechanisms tested at once; an unadjusted 0.05 would be expected to turn
+    up a finding by chance about once a run."""
+    alone = stats.benjamini_hochberg({"m0": 0.01})["m0"]
+    among = stats.benjamini_hochberg({"m0": 0.01, **{f"m{i}": 0.9 for i in range(1, 18)}})["m0"]
+    assert alone == 0.01
+    assert among == pytest.approx(0.18, abs=0.01), "the same p must cost more among 18 tests"
+
+
+# --- the enrichment result -----------------------------------------------------------
+
+@pytest.fixture
+def fresh():
+    """An empty database. The shared `conn` fixture arrives with a corpus already in it,
+    which would make every absolute count in this file off by its size."""
+    c = db.connect(":memory:")
+    yield c
+    c.close()
+
+
+def _seed(conn, panel_hits: int, control_hits: int, n_panel: int = 50, n_ctl: int = 100):
+    """A corpus where `dna_repair` appears in a known number of papers on each side."""
+    def add(pmid, species, mech):
+        db.upsert_doc(conn, {"pmid": pmid, "title": "t", "abstract": "a" * 80, "journal": "J",
+                             "pub_year": 2020, "pub_types": [], "mesh": [], "doi": "",
+                             "entrez_date": "", "flags": [], "retrieved_at": "",
+                             "snapshot_file": ""}, species, "aging")
+        if mech:
+            conn.execute(
+                """INSERT OR IGNORE INTO findings (pmid, species_key, mechanism, hallmarks,
+                   tier, direction, evidence_type, quote, extractor, created_at)
+                   VALUES (?,?,?,'[]','association','up','primary','q','lexicon-v1',?)""",
+                (pmid, species, mech, db.now_iso()),
+            )
+    for i in range(n_panel):
+        add(f"p{i}", "naked_mole_rat", "dna_repair" if i < panel_hits else None)
+    for i in range(n_ctl):
+        add(f"c{i}", "mouse", "dna_repair" if i < control_hits else None)
+    conn.commit()
+
+
+def test_enrichment_counts_papers_and_reports_both_directions(fresh):
+    _seed(fresh, panel_hits=25, control_hits=10)        # 50% vs 10%
+    e = graph.enrichment(fresh, ["aging"])
+    row = e["rows"]["dna_repair"]
+    assert e["panel_papers"] == 50 and e["control_papers"] == 100
+    assert row["panel_rate"] == 50.0 and row["control_rate"] == 10.0
+    assert row["direction"] == "over" and row["enrichment"] > 3
+    assert row["q"] < 0.001
+
+    # A mechanism nobody mentions has no rate ratio at all. Smoothing one into existence
+    # reported 1.96x for a mechanism absent from the whole corpus - the ratio of the two
+    # corpus SIZES, dressed as biology.
+    quiet = e["rows"]["telomere"]
+    assert quiet["enrichment"] is None and quiet["direction"] == "absent" and quiet["q"] == 1.0
+
+    # Present in the panel and nowhere in the comparators: a lower bound, labelled.
+    _seed_one(conn_for(e), "telomere") if False else None
+
+
+def test_a_mechanism_commoner_in_ordinary_animals_is_reported_as_depleted(fresh):
+    _seed(fresh, panel_hits=5, control_hits=50)         # 10% vs 50%
+    row = graph.enrichment(fresh, ["aging"])["rows"]["dna_repair"]
+    assert row["direction"] == "under" and row["enrichment"] < 1
+    assert row["q"] < 0.001, "a real depletion should survive the correction"
+
+
+def test_one_paper_cannot_inflate_a_rate(fresh):
+    """The unit is the paper. Ten findings in one paper is one paper's worth of evidence,
+    and counting findings would let a single heavily-annotated paper move the number."""
+    _seed(fresh, panel_hits=1, control_hits=1)
+    for i in range(9):
+        fresh.execute(
+            """INSERT OR IGNORE INTO findings (pmid, species_key, mechanism, hallmarks, tier,
+               direction, evidence_type, quote, extractor, created_at)
+               VALUES ('p0','naked_mole_rat','dna_repair','[]','association','up','primary',?,'lexicon-v1',?)""",
+            (f"quote {i}", db.now_iso()),
+        )
+    fresh.commit()
+    row = graph.enrichment(fresh, ["aging"])["rows"]["dna_repair"]
+    assert row["panel_papers_with"] == 1
+
+
+def test_a_comparative_paper_counts_for_the_panel_not_the_background(fresh):
+    """A naked mole-rat / mouse comparison is about the animal with the trait. Counting it
+    as background would subtract the comparative literature from the signal."""
+    _seed(fresh, panel_hits=5, control_hits=5)
+    for sp in ("naked_mole_rat", "mouse"):
+        db.upsert_doc(fresh, {"pmid": "both1", "title": "t", "abstract": "a" * 80, "journal": "J",
+                             "pub_year": 2020, "pub_types": [], "mesh": [], "doi": "",
+                             "entrez_date": "", "flags": [], "retrieved_at": "",
+                             "snapshot_file": ""}, sp, "aging")
+    fresh.commit()
+    e = graph.enrichment(fresh, ["aging"])
+    assert e["panel_papers"] == 51 and e["control_papers"] == 100
+
+
+# --- refusing to report rather than reporting something false -------------------------
+
+def test_no_comparator_papers_means_no_number_at_all(fresh):
+    """An enrichment number with no comparison is not a weaker number, it is not a number."""
+    _seed(fresh, panel_hits=10, control_hits=0, n_ctl=0)
+    e = graph.enrichment(fresh, ["aging"])
+    assert e["rows"] == {} and "no comparator papers" in e["unavailable"]
+
+
+def test_comparators_present_but_unextracted_is_a_failure_not_a_discovery(fresh):
+    """Every comparator rate reading zero means the graph was built before the comparators
+    arrived. Reporting that would have been 100x enrichment on every mechanism at once -
+    exactly how a spectacular false result would ship."""
+    _seed(fresh, panel_hits=10, control_hits=0)
+    e = graph.enrichment(fresh, ["aging"])
+    assert e["rows"] == {}
+    assert "none carries a finding" in e["unavailable"] and "graph build" in e["unavailable"]
+
+
+def test_converge_still_works_and_says_when_it_has_not_compared(fresh):
+    _seed(fresh, panel_hits=10, control_hits=0, n_ctl=0)
+    rows = graph.converge(fresh, topic_keys=["aging"])
+    assert rows, "convergence must still compute without comparators"
+    assert all(r["enrichment"] is None for r in rows)
+    assert all(r["enrichment_unavailable"] for r in rows)
+    assert "not compared against anything" in graph.render_enrichment(rows)
+
+
+def test_one_instrument_on_both_sides(fresh):
+    """If the panel were read by the model extractor and the comparators by the lexicon,
+    every mechanism the model catches and the lexicon misses would look like enrichment."""
+    _seed(fresh, panel_hits=25, control_hits=10)
+    fresh.execute(
+        """INSERT OR IGNORE INTO findings (pmid, species_key, mechanism, hallmarks, tier,
+           direction, evidence_type, quote, extractor, created_at)
+           VALUES ('p40','naked_mole_rat','telomere','[]','association','up','primary','q','model-x',?)""",
+        (db.now_iso(),),
+    )
+    fresh.commit()
+    e = graph.enrichment(fresh, ["aging"])
+    assert e["extractor"] == "lexicon-v1"
+    assert e["rows"]["telomere"]["panel_papers_with"] == 0, "a model finding leaked into a rate"
+
+
+# --- the thing that must never happen ------------------------------------------------
+
+def test_a_comparator_paper_is_never_retrievable_as_evidence(fresh):
+    """The worst failure this feature could produce: a mouse paper cited as evidence
+    about a bowhead whale."""
+    _seed(fresh, panel_hits=5, control_hits=5)
+    pmids = {d["pmid"] for d in db.get_docs(fresh)}
+    assert not any(p.startswith("c") for p in pmids), "comparator papers reached retrieval"
+    assert len(db.get_docs(fresh, species_keys=["mouse"])) == 0
+    assert len(db.get_docs(fresh, species_keys=["mouse"], include_controls=True)) == 100
+
+
+def test_a_comparator_is_never_a_species_supporting_a_mechanism(fresh):
+    _seed(fresh, panel_hits=5, control_hits=50)
+    row = next(r for r in graph.converge(fresh, topic_keys=["aging"])
+               if r["mechanism"] == "dna_repair")
+    assert row["supporting_species"] == ["naked_mole_rat"]
+    assert "mouse" not in row["species"], "a comparator became panel support"
+    assert row["n_lineages"] == 1, "a comparator was counted as an independent lineage"
+
+
+def test_comparators_do_not_deflate_the_corpus_or_coverage(fresh):
+    """They are counted, never quoted, and carry no full text, so including them in a
+    coverage figure halves it - the aging corpus read 20% instead of 54%."""
+    _seed(fresh, panel_hits=5, control_hits=5)
+    assert db.count_docs(fresh) == 50
+    assert db.count_control_docs(fresh) == 100
+    assert db.count_docs(fresh, include_controls=True) == 150
+    assert db.count_docs_by_topic(fresh) == {"aging": 50}
+    assert db.fulltext_stats(fresh)["docs"] == 50
+
+
+def test_a_recheck_does_not_top_up_a_sampled_comparator_corpus():
+    """A comparator corpus is a seeded random sample of a far larger literature. Adding
+    whatever is new each week would grow it without bound and tilt it toward recent work,
+    which is the bias the sampling exists to remove."""
+    assert all(sp not in config.CONTROL_SPECIES
+               for _, sp in topics.pairs(["aging"], controls=False))
+    assert any(sp in config.CONTROL_SPECIES for _, sp in topics.pairs(["aging"]))
+
+
+def test_comparators_are_sampled_uniformly_not_by_recency(monkeypatch):
+    """PubMed returns newest first, so the first N is a sample of current research
+    fashion - and research fashion is the confound this number has to survive."""
+    from cora import ingest
+
+    universe = [str(900000 + i) for i in range(5000)]
+    monkeypatch.setattr(ingest, "esearch", lambda term, retmax=10000: list(universe))
+    seen: list[list[str]] = []
+    monkeypatch.setattr(ingest, "fetch_docs",
+                        lambda pmids, tag, log=None: seen.append(list(pmids)) or [])
+    conn = db.connect(":memory:")
+    out = ingest.ingest_species(conn, config.SPECIES["mouse"], topics.BUILTIN["aging"],
+                                sample=400, log=lambda *a: None)
+    got = seen[0]
+    assert len(got) == 400 and out["sampled_from"] == 5000
+    newest = set(universe[-400:])
+    assert len(newest & set(got)) < 120, "the sample is clustered at the recent end"
+
+    again = []
+    monkeypatch.setattr(ingest, "fetch_docs",
+                        lambda pmids, tag, log=None: again.append(list(pmids)) or [])
+    ingest.ingest_species(conn, config.SPECIES["mouse"], topics.BUILTIN["aging"],
+                          sample=400, log=lambda *a: None)
+    assert again[0] == got, "the sample must be reproducible from its seed"
+
+
+# --- what a reader is shown ----------------------------------------------------------
+
+def test_the_report_flags_a_single_species_result(fresh):
+    """The naked mole-rat's hyaluronan is a famous single-species finding. Printing 20x
+    beside it without a flag would read as a cross-species pattern."""
+    _seed(fresh, panel_hits=25, control_hits=2)
+    text = graph.render_enrichment(graph.converge(fresh, topic_keys=["aging"]))
+    assert "one species only" in text
+    assert "dna_repair" in text and "comparator papers" in text
+
+
+def test_the_report_states_what_the_comparison_cannot_settle(fresh):
+    _seed(fresh, panel_hits=25, control_hits=10)
+    text = graph.render_enrichment(graph.converge(fresh, topic_keys=["aging"]))
+    assert "caveat:" in text and "killifish" in text
+
+
+def test_the_breadth_table_admits_it_is_not_the_headline(fresh):
+    _seed(fresh, panel_hits=25, control_hits=10)
+    rows = graph.converge(fresh, topic_keys=["aging"])
+    text = graph.render_convergence(rows, min_lineages=1)
+    assert "saturated" in text and "enrichment table" in text
+
+
+def test_absent_from_the_comparators_only_is_reported_as_a_lower_bound(fresh):
+    """The ratio is unbounded, so the number is a floor and has to read as one.
+
+    The comparators do carry findings here, for a different mechanism: comparators with
+    no findings AT ALL is a pipeline failure and is refused outright, which is a
+    different case and has its own test.
+    """
+    _seed(fresh, panel_hits=20, control_hits=0)
+    fresh.execute(
+        """INSERT OR IGNORE INTO findings (pmid, species_key, mechanism, hallmarks, tier,
+           direction, evidence_type, quote, extractor, created_at)
+           VALUES ('c0','mouse','senescence','[]','association','up','primary','q','lexicon-v1',?)""",
+        (db.now_iso(),),
+    )
+    fresh.commit()
+    row = graph.enrichment(fresh, ["aging"])["rows"]["dna_repair"]
+    assert row["bound"] == "at least" and row["direction"] == "over"
+    assert row["enrichment"] > 50 and row["q"] < 0.001
+    assert ">=" in graph.render_enrichment(graph.converge(fresh, topic_keys=["aging"]))
+
+
+def test_a_mechanism_absent_from_both_sides_has_no_ratio(fresh):
+    """`enrichment` reports every mechanism in the vocabulary, so the ones nobody has
+    mentioned are visible as absent rather than as a ratio of the two corpus sizes."""
+    _seed(fresh, panel_hits=10, control_hits=5)
+    rows = graph.enrichment(fresh, ["aging"])["rows"]
+    absent = [m for m, r in rows.items() if r["enrichment"] is None]
+    assert "telomere" in absent and "dna_repair" not in absent
+    assert all(rows[m]["direction"] == "absent" and rows[m]["q"] == 1.0 for m in absent)

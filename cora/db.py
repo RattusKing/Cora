@@ -353,10 +353,35 @@ def get_docs(
     conn: sqlite3.Connection,
     species_keys: list[str] | None = None,
     topic_keys: list[str] | None = None,
+    include_controls: bool = False,
 ) -> list[dict]:
-    """Abstracts, optionally restricted to species and/or topics (an AND of both filters)."""
+    """Abstracts, optionally restricted to species and/or topics (an AND of both filters).
+
+    Comparator papers are left out unless `include_controls`. This function feeds the
+    retrieval index, so a mouse paper reaching it is a mouse paper a card can cite as
+    evidence about a bowhead whale. Only the enrichment count wants them, and it asks
+    for them by name.
+    """
+    from . import config
+
     where: list[str] = []
     args: list = []
+    if not include_controls and config.CONTROL_SPECIES:
+        ctl = sorted(config.CONTROL_SPECIES)
+        if species_keys:
+            species_keys = [k for k in species_keys if k not in config.CONTROL_SPECIES]
+            if not species_keys:
+                return []
+        else:
+            # Drop a paper only when EVERY species it is linked to is a comparator. A
+            # paper comparing a naked mole-rat with a mouse carries both links and is one
+            # of the most useful papers in the corpus; excluding it for mentioning a
+            # mouse would quietly delete exactly the comparative work a card wants.
+            where.append(
+                "d.pmid NOT IN (SELECT pmid FROM doc_species GROUP BY pmid HAVING "
+                f"SUM(CASE WHEN species_key IN ({','.join('?' * len(ctl))}) THEN 0 ELSE 1 END) = 0)"
+            )
+            args += ctl
     if species_keys:
         where.append(f"d.pmid IN (SELECT pmid FROM doc_species WHERE species_key IN ({','.join('?' * len(species_keys))}))")
         args += list(species_keys)
@@ -454,12 +479,33 @@ def fulltext_rows(conn: sqlite3.Connection, pmids: list[str] | None = None) -> d
     return {r["pmid"]: dict(r) for r in rows}
 
 
-def fulltext_stats(conn: sqlite3.Connection, topic_keys: list[str] | None = None) -> dict:
-    """How much of the corpus Cora actually holds the body of."""
-    where, args = "", []
+def _not_control_only() -> str:
+    """SQL fragment keeping papers that are about at least one panel species.
+
+    Comparator papers are deliberately never fetched in full text, so counting them in a
+    coverage figure halves it: the aging corpus read 20% instead of 54% the moment
+    comparators arrived. Coverage is a statement about the papers Cora quotes from.
+    """
+    from . import config
+
+    if not config.CONTROL_SPECIES:
+        return ""
+    keys = ",".join("'" + k.replace("'", "''") + "'" for k in sorted(config.CONTROL_SPECIES))
+    return (" AND pmid IN (SELECT pmid FROM doc_species GROUP BY pmid HAVING "
+            f"SUM(CASE WHEN species_key IN ({keys}) THEN 0 ELSE 1 END) > 0)")
+
+
+def fulltext_stats(conn: sqlite3.Connection, topic_keys: list[str] | None = None,
+                   include_controls: bool = False) -> dict:
+    """How much of the corpus Cora actually holds the body of.
+
+    Comparator papers are excluded by default: they are counted, never quoted, and no
+    full text is fetched for them, so including them only deflates the coverage figure.
+    """
+    where, args = "" if include_controls else _not_control_only(), []
     if topic_keys:
         marks = ",".join("?" * len(topic_keys))
-        where = f" AND pmid IN (SELECT pmid FROM doc_topic WHERE topic_key IN ({marks}))"
+        where += f" AND pmid IN (SELECT pmid FROM doc_topic WHERE topic_key IN ({marks}))"
         args = list(topic_keys)
     docs = conn.execute(f"SELECT COUNT(*) AS n FROM docs WHERE 1{where}", args).fetchone()["n"]
     by_status = {
@@ -487,14 +533,41 @@ def fulltext_stats(conn: sqlite3.Connection, topic_keys: list[str] | None = None
     }
 
 
-def count_docs(conn: sqlite3.Connection, topic_keys: list[str] | None = None) -> int:
-    """Unique abstracts. Summing count_docs_by_species double-counts papers about two species."""
+def count_docs(conn: sqlite3.Connection, topic_keys: list[str] | None = None,
+               include_controls: bool = False) -> int:
+    """Unique abstracts. Summing count_docs_by_species double-counts papers about two species.
+
+    Comparator papers are excluded by default. "Cora holds 1,841 papers" would be a
+    misleading thing to print when 1,172 of them exist only to be counted against the
+    other 669 and can never be quoted; `count_control_docs` reports those separately.
+    """
+    ctl = "" if include_controls else _not_control_only()
     if topic_keys:
         marks = ",".join("?" * len(topic_keys))
         return conn.execute(
-            f"SELECT COUNT(DISTINCT pmid) AS n FROM doc_topic WHERE topic_key IN ({marks})", list(topic_keys)
+            f"SELECT COUNT(DISTINCT pmid) AS n FROM doc_topic WHERE topic_key IN ({marks})"
+            + ctl.replace(" AND pmid IN", " AND pmid IN", 1),
+            list(topic_keys),
         ).fetchone()["n"]
-    return conn.execute("SELECT COUNT(*) AS n FROM docs").fetchone()["n"]
+    return conn.execute(f"SELECT COUNT(*) AS n FROM docs WHERE 1{ctl}").fetchone()["n"]
+
+
+def count_control_docs(conn: sqlite3.Connection, topic_keys: list[str] | None = None) -> int:
+    """Comparator papers: counted for the enrichment test, never quotable as evidence."""
+    from . import config
+
+    if not config.CONTROL_SPECIES:
+        return 0
+    keys = sorted(config.CONTROL_SPECIES)
+    marks = ",".join("?" * len(keys))
+    q = (f"SELECT COUNT(DISTINCT pmid) AS n FROM doc_species WHERE species_key IN ({marks})"
+         + _not_control_only().replace(" AND pmid IN (SELECT", " AND pmid NOT IN (SELECT", 1))
+    args: list = list(keys)
+    if topic_keys:
+        tm = ",".join("?" * len(topic_keys))
+        q += f" AND pmid IN (SELECT pmid FROM doc_topic WHERE topic_key IN ({tm}))"
+        args += list(topic_keys)
+    return conn.execute(q, args).fetchone()["n"]
 
 
 def count_docs_by_species(conn: sqlite3.Connection, topic_keys: list[str] | None = None) -> dict[str, int]:
@@ -521,8 +594,16 @@ def count_docs_by_species(conn: sqlite3.Connection, topic_keys: list[str] | None
     return {r["species_key"]: r["n"] for r in rows}
 
 
-def count_docs_by_topic(conn: sqlite3.Connection) -> dict[str, int]:
-    rows = conn.execute("SELECT topic_key, COUNT(*) AS n FROM doc_topic GROUP BY topic_key").fetchall()
+def count_docs_by_topic(conn: sqlite3.Connection, include_controls: bool = False) -> dict[str, int]:
+    """Papers per topic, panel only by default - so it reconciles with `count_docs`.
+
+    Printed side by side, "aging: 1841" next to a corpus total of 669 reads as a bug in
+    one of them.
+    """
+    rows = conn.execute(
+        f"SELECT topic_key, COUNT(*) AS n FROM doc_topic WHERE 1"
+        f"{'' if include_controls else _not_control_only()} GROUP BY topic_key"
+    ).fetchall()
     return {r["topic_key"]: r["n"] for r in rows}
 
 
