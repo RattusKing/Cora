@@ -546,8 +546,7 @@ def cmd_graph(args):
         rows = graph.converge(conn, min_tier=args.min_tier, perms=args.perms, extractor=args.extractor, topic_keys=tks)
         # By topic: each block is its own single-topic comparison, so its species and
         # lineage columns belong to the topic in its heading.
-        enr = graph.render_enrichment_by_topic(conn, tks, min_tier=args.min_tier, rows=rows,
-                                               extractor=args.extractor, perms=args.perms)
+        enr = graph.render_enrichment_by_topic(conn, tks, min_tier=args.min_tier)
         if enr:
             print(enr)
             print()

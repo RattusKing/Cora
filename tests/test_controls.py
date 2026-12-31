@@ -105,6 +105,13 @@ def fresh():
     c.close()
 
 
+def _mark_read(conn, topic: str = "aging", extractor: str = "lexicon-v1"):
+    """What `graph.build` records: these papers were read, whatever was found in them."""
+    conn.execute("INSERT OR IGNORE INTO extraction SELECT pmid, topic_key, ? FROM doc_topic "
+                 "WHERE topic_key = ?", (extractor, topic))
+    conn.commit()
+
+
 def _seed(conn, panel_hits: int, control_hits: int, n_panel: int = 50, n_ctl: int = 100):
     """A corpus where `dna_repair` appears in a known number of papers on each side."""
     def add(pmid, species, mech):
@@ -124,6 +131,7 @@ def _seed(conn, panel_hits: int, control_hits: int, n_panel: int = 50, n_ctl: in
     for i in range(n_ctl):
         add(f"c{i}", "mouse", "dna_repair" if i < control_hits else None)
     conn.commit()
+    _mark_read(conn)
 
 
 def test_enrichment_counts_papers_and_reports_both_directions(fresh):
@@ -176,6 +184,7 @@ def test_a_comparative_paper_counts_for_the_panel_not_the_background(fresh):
                              "entrez_date": "", "flags": [], "retrieved_at": "",
                              "snapshot_file": ""}, sp, "aging")
     fresh.commit()
+    _mark_read(fresh)
     e = graph.enrichment(fresh, ["aging"])
     assert e["panel_papers"] == 51 and e["control_papers"] == 100
 
@@ -194,9 +203,10 @@ def test_comparators_present_but_unextracted_is_a_failure_not_a_discovery(fresh)
     arrived. Reporting that would have been 100x enrichment on every mechanism at once -
     exactly how a spectacular false result would ship."""
     _seed(fresh, panel_hits=10, control_hits=0)
+    fresh.execute("DELETE FROM extraction WHERE pmid LIKE 'c%'")
     e = graph.enrichment(fresh, ["aging"])
     assert e["rows"] == {}
-    assert "none carries a finding" in e["unavailable"] and "graph build" in e["unavailable"]
+    assert "100 comparator papers" in e["unavailable"] and "graph build" in e["unavailable"]
 
 
 def test_converge_still_works_and_says_when_it_has_not_compared(fresh):
@@ -1043,32 +1053,6 @@ def test_a_panel_absent_row_does_not_leak_one_topics_ratio_onto_a_card(fresh):
     assert next(r for r in one if r["panel_absent"])["enrichment"] is not None
 
 
-def test_a_narrow_topic_can_still_report_a_lower_bound(fresh):
-    """The "every comparator rate is zero" guard could not tell a stale graph from a
-    vocabulary the comparators genuinely never mention, and discarded the result either
-    way - so a one-mechanism topic, which is what `cora topics --add` produces, could
-    never report an enrichment at all."""
-    _seed(fresh, panel_hits=20, control_hits=0)
-    # The comparators DO carry a finding, just not in this topic's vocabulary.
-    fresh.execute(
-        """INSERT OR IGNORE INTO findings (pmid, species_key, mechanism, hallmarks, tier,
-           direction, evidence_type, quote, extractor, created_at)
-           VALUES ('c0','mouse','senescence','[]','association','up','primary','q','lexicon-v1',?)""",
-        (db.now_iso(),),
-    )
-    fresh.commit()
-    e = graph.enrichment(fresh, ["aging"])
-    assert e["rows"], e.get("unavailable")
-    row = e["rows"]["dna_repair"]
-    assert row["bound"] == "at least" and row["q"] < 0.001
-
-    # But a genuinely stale graph is still refused.
-    fresh.execute("DELETE FROM findings WHERE species_key = 'mouse'")
-    fresh.commit()
-    stale = graph.enrichment(fresh, ["aging"])
-    assert stale["rows"] == {} and "graph build" in stale["unavailable"]
-
-
 def test_a_model_build_does_not_pay_to_read_comparator_papers(fresh):
     """`enrichment` pins the lexicon on both sides and nothing else reads comparator
     findings, so sending them to a paid model was ~1,148 discarded calls against 669
@@ -1157,67 +1141,6 @@ def test_one_topics_findings_do_not_vouch_for_another_topics_corpus(fresh):
     assert "graph build" in out["unavailable"]
 
 
-def test_a_panel_read_by_another_instrument_is_not_reported_as_depletion(fresh):
-    """`build` writes comparator findings under the lexicon even during a model build, so
-    a panel read only by the model has zero lexicon rows against real comparator counts -
-    reporting every mechanism as MORE common in ordinary animals, the headline statistic
-    with its sign flipped."""
-    _seed(fresh, panel_hits=0, control_hits=10)
-    for i in range(30):  # the panel IS extracted, by another instrument
-        fresh.execute(
-            """INSERT OR IGNORE INTO findings (pmid, species_key, mechanism, hallmarks, tier,
-               direction, evidence_type, quote, extractor, created_at)
-               VALUES (?,'naked_mole_rat','dna_repair','[]','association','up','primary','q',
-                       'anthropic-claude-opus-5',?)""",
-            (f"p{i}", db.now_iso()),
-        )
-    fresh.commit()
-    out = graph.enrichment(fresh, ["aging"])
-    assert out["rows"] == {}, f"sign-flipped: {out['rows'].get('dna_repair')}"
-    assert "another extractor" in out["unavailable"]
-
-    # But a panel that genuinely never mentions it is still reported, as an upper bound.
-    fresh.execute("DELETE FROM findings WHERE extractor LIKE 'anthropic%'")
-    fresh.commit()
-    row = graph.enrichment(fresh, ["aging"])["rows"]["dna_repair"]
-    assert row["bound"] == "at most"
-
-
-def test_a_redraw_leaves_no_residue_when_two_comparators_match_one_paper(fresh):
-    """Mouse and rat queries both match any paper naming mice and rats. The species delete
-    was guarded by "still in some topic" and deadlocked against the topic delete, so such
-    a paper kept its link for ever - and n_ctl, the denominator under every published rate,
-    drifted upward with each redraw."""
-    from cora import topics as topics_mod
-
-    for pmid, sp in (("both", "mouse"), ("both", "rat"),
-                     ("comp", "naked_mole_rat"), ("comp", "mouse")):
-        db.upsert_doc(fresh, {"pmid": pmid, "title": "t", "abstract": "a" * 80, "journal": "J",
-                              "pub_year": 2020, "pub_types": [], "mesh": [], "doi": "",
-                              "entrez_date": "", "flags": [], "retrieved_at": "",
-                              "snapshot_file": ""}, sp, "aging")
-    fresh.commit()
-    topic = topics_mod.get("aging", fresh)
-    gone, marks = ["both", "comp"], "?,?"
-    ts = sorted(set(topic.all_species))
-    fresh.execute(f"DELETE FROM doc_species WHERE species_key = ? AND pmid IN ({marks})",
-                  ["mouse"] + gone)
-    fresh.execute(
-        f"""DELETE FROM doc_topic WHERE topic_key = ? AND pmid IN ({marks})
-            AND pmid NOT IN (SELECT pmid FROM doc_species
-                             WHERE species_key IN ({','.join('?' * len(ts))}))""",
-        ["aging"] + gone + ts)
-    fresh.commit()
-    assert not [r[0] for r in fresh.execute(
-        "SELECT pmid FROM doc_species WHERE species_key = 'mouse'")], "mouse residue"
-    # The other comparator keeps its own claim, and both papers keep the topic that still
-    # has a species claiming them.
-    assert [r[0] for r in fresh.execute(
-        "SELECT pmid FROM doc_species WHERE species_key = 'rat'")] == ["both"]
-    assert sorted(r[0] for r in fresh.execute(
-        "SELECT pmid FROM doc_topic WHERE topic_key = 'aging'")) == ["both", "comp"]
-
-
 def test_every_row_has_a_usable_direction_and_perms(fresh):
     """Coercing rows[0] flattened `direction` to {} and, with no rows at all, dropped both
     keys - so `r["direction"]["up"]` raised on the rows promised to be uniform."""
@@ -1225,3 +1148,188 @@ def test_every_row_has_a_usable_direction_and_perms(fresh):
     for row in graph.converge(fresh, topic_keys=["aging"]):
         assert isinstance(row["direction"], dict) and "up" in row["direction"]
         assert isinstance(row["perms"], int)
+
+
+# --- facts recorded instead of inferred ------------------------------------------------
+# Three guards in a row tried to infer "was this read?" and "whose sample is this?" from
+# findings and links, and each was wrong in a new way. Both are now stored. These tests go
+# through `graph.build` and `ingest_species`, not through a copy of their SQL.
+
+REPAIR = "Enhanced DNA repair capacity was observed in these animals. " * 3
+NOTHING = "The animals were housed in groups and weighed every week. " * 3
+
+
+def _paper(conn, pmid, species, topic="aging", text=NOTHING):
+    db.upsert_doc(conn, {"pmid": pmid, "title": "t", "abstract": text, "journal": "J",
+                         "pub_year": 2020, "pub_types": [], "mesh": [], "doi": "",
+                         "entrez_date": "", "flags": [], "retrieved_at": "",
+                         "snapshot_file": ""}, species, topic)
+
+
+class _Model:
+    """A stand-in for the paid extractor: reports DNA repair in every paper it is given."""
+    name = "model-x"
+
+    def extract(self, doc, vocab):
+        return [graph.Finding(pmid=doc["pmid"], species_key=doc["species"][0],
+                              mechanism="dna_repair", hallmarks=[], tier="association",
+                              direction="up", evidence_type="primary",
+                              quote=doc["abstract"][:58], extractor=self.name)]
+
+
+def _redraw(monkeypatch, conn, species, topic, pmids):
+    from cora import ingest
+
+    monkeypatch.setattr(ingest, "esearch_all", lambda term, log=None: (list(pmids), len(pmids), 0))
+    monkeypatch.setattr(ingest, "fetch_docs", lambda ids, tag, log=None: [
+        {"pmid": x, "title": "t", "abstract": NOTHING, "journal": "J", "pub_year": 2020,
+         "pub_types": [], "mesh": [], "doi": "", "entrez_date": "", "flags": [],
+         "retrieved_at": "", "snapshot_file": ""} for x in ids])
+    ingest.ingest_species(conn, config.SPECIES[species], topics.BUILTIN[topic],
+                          sample=20, log=lambda *a: None)
+
+
+def _col(conn, sql, *args):
+    return sorted(r[0] for r in conn.execute(sql, args))
+
+
+def test_a_topic_whose_comparators_never_mention_its_mechanism_reports_a_bound(fresh):
+    """What `cora topics --add` produces: one mechanism, and comparators that were read and
+    do not mention it. Refusing sent the user to re-run a build that had already run."""
+    spec = topics.custom_topic(key="repair_only", name="R", question="Q?", terms="t*",
+                               species=["naked_mole_rat"], mechanisms=["dna_repair"],
+                               controls=["mouse"])
+    db.save_custom_topic(fresh, spec.key, topics.to_json(spec))
+    for i in range(40):
+        _paper(fresh, f"p{i}", "naked_mole_rat", "repair_only", REPAIR if i < 15 else NOTHING)
+    for i in range(100):
+        _paper(fresh, f"c{i}", "mouse", "repair_only")
+    fresh.commit()
+    assert "not read" in graph.enrichment(fresh, ["repair_only"])["unavailable"]
+
+    graph.build(fresh, topic_keys=["repair_only"], log=lambda *a: None)
+    row = graph.enrichment(fresh, ["repair_only"])["rows"]["dna_repair"]
+    assert row["bound"] == "at least" and row["panel_papers_with"] == 15 and row["q"] < 0.001
+
+
+def test_editing_a_topics_vocabulary_forgets_what_was_read_for_it(fresh):
+    """Read for the old vocabulary says nothing about a mechanism added since."""
+    def spec(mechs):
+        return topics.custom_topic(key="mine_two", name="R", question="Q?", terms="t*",
+                                   species=["naked_mole_rat"], mechanisms=mechs, controls=["mouse"])
+    db.save_custom_topic(fresh, "mine_two", topics.to_json(spec(["dna_repair"])))
+    _paper(fresh, "p1", "naked_mole_rat", "mine_two", REPAIR)
+    _paper(fresh, "c1", "mouse", "mine_two")
+    fresh.commit()
+    graph.build(fresh, topic_keys=["mine_two"], log=lambda *a: None)
+    assert graph.enrichment(fresh, ["mine_two"])["rows"]
+    db.save_custom_topic(fresh, "mine_two", topics.to_json(spec(["dna_repair", "telomere"])))
+    assert "not read" in graph.enrichment(fresh, ["mine_two"])["unavailable"]
+
+
+def test_a_panel_read_only_by_a_model_is_refused_not_reported_as_depletion(fresh):
+    for i in range(10):
+        _paper(fresh, f"p{i}", "naked_mole_rat", text=REPAIR)
+        _paper(fresh, f"c{i}", "mouse", text=REPAIR)
+    fresh.commit()
+    graph.build(fresh, _Model(), topic_keys=["aging"], log=lambda *a: None)
+    out = graph.enrichment(fresh, ["aging"])
+    assert out["rows"] == {} and "10 panel papers" in out["unavailable"]
+
+
+def test_papers_stored_since_the_last_build_are_left_out_and_reported(fresh):
+    for i in range(10):
+        _paper(fresh, f"p{i}", "naked_mole_rat", text=REPAIR)
+        _paper(fresh, f"c{i}", "mouse", text=REPAIR)
+    fresh.commit()
+    graph.build(fresh, topic_keys=["aging"], log=lambda *a: None)
+    for i in range(10, 40):
+        _paper(fresh, f"c{i}", "mouse", text=REPAIR)
+    fresh.commit()
+    e = graph.enrichment(fresh, ["aging"])
+    assert e["control_papers"] == 10 and e["rows"]["dna_repair"]["enrichment"] == 1.0
+    assert "0 panel and 30 comparator papers" in graph.render_enrichment_by_topic(fresh, ["aging"])
+
+
+def test_the_species_count_comes_from_the_same_reading_as_the_rate(fresh):
+    """A model finding DNA repair in four species must not remove the warning from a
+    lexicon rate that rests on one."""
+    panel = ["naked_mole_rat", "bowhead_whale", "greenland_shark", "ocean_quahog"]
+    for i, sp in enumerate(panel):
+        _paper(fresh, f"p{i}", sp, text=REPAIR if i == 0 else NOTHING)
+    for i in range(10):
+        _paper(fresh, f"c{i}", "mouse")
+    fresh.commit()
+    graph.build(fresh, topic_keys=["aging"], log=lambda *a: None)
+    graph.build(fresh, _Model(), topic_keys=["aging"], log=lambda *a: None)
+    rows = graph.converge(fresh, topic_keys=["aging"], extractor="model-x")
+    assert next(r for r in rows if r["mechanism"] == "dna_repair")["n_species"] == 4
+    line = next(x for x in graph.render_enrichment_by_topic(fresh, ["aging"]).splitlines()
+                if x.startswith("dna_repair"))
+    assert "1/8" in line and "one species only" in line
+
+    from cora.card import _enrichment_phrase
+    assert "ONE species" in _enrichment_phrase(graph.enrichment(fresh, ["aging"])["rows"]["dna_repair"])
+
+
+def test_a_model_build_replaces_its_own_comparator_rows(fresh):
+    _paper(fresh, "p0", "naked_mole_rat", text=REPAIR)
+    _paper(fresh, "c0", "mouse", text=REPAIR)
+    fresh.execute("""INSERT INTO findings (pmid, species_key, mechanism, hallmarks, tier, direction,
+                     evidence_type, quote, extractor, created_at)
+                     VALUES ('c0','mouse','telomere','[]','association','up','primary','old',
+                             'lexicon-v1','')""")
+    fresh.commit()
+    graph.build(fresh, _Model(), topic_keys=["aging"], log=lambda *a: None)
+    assert _col(fresh, "SELECT mechanism FROM findings WHERE pmid = 'c0'") == ["dna_repair"]
+
+
+def test_a_redraw_releases_only_its_own_claim(monkeypatch, fresh):
+    """One paper per way a claim can be shared. Every redraw bug so far was one of these."""
+    _paper(fresh, "alone", "mouse")
+    _paper(fresh, "two_comparators", "mouse"); _paper(fresh, "two_comparators", "rat")
+    _paper(fresh, "comparative", "mouse"); _paper(fresh, "comparative", "naked_mole_rat")
+    _paper(fresh, "two_topics", "mouse"); _paper(fresh, "two_topics", "mouse", "regeneration")
+    _paper(fresh, "crossed", "mouse", "regeneration"); _paper(fresh, "crossed", "rat")
+    fresh.commit()
+    new = [f"new{i}" for i in range(10)]
+    _redraw(monkeypatch, fresh, "mouse", "aging", new)
+
+    links = "SELECT species_key FROM doc_species WHERE pmid = ?"
+    held = "SELECT topic_key FROM doc_topic WHERE pmid = ?"
+    assert _col(fresh, "SELECT pmid FROM docs WHERE pmid = 'alone'") == []
+    assert (_col(fresh, links, "two_comparators"), _col(fresh, held, "two_comparators")) == (["rat"], ["aging"])
+    assert (_col(fresh, links, "comparative"), _col(fresh, held, "comparative")) == (["naked_mole_rat"], ["aging"])
+    # Regeneration's mouse sample still owns this paper: it must not lose it.
+    assert (_col(fresh, links, "two_topics"), _col(fresh, held, "two_topics")) == (["mouse"], ["regeneration"])
+    # Never in the mouse/aging sample at all, so nothing about it changes.
+    assert (_col(fresh, links, "crossed"), _col(fresh, held, "crossed")) == (["mouse", "rat"], ["aging", "regeneration"])
+    assert _col(fresh, "SELECT pmid FROM doc_pair WHERE topic_key='aging' AND species_key='mouse'") == sorted(new)
+
+
+def test_an_older_database_gets_its_claims_back(monkeypatch, tmp_path):
+    """Without the backfill a redraw on an existing database would release nothing."""
+    path = tmp_path / "old.db"
+    conn = db.connect(path)
+    _paper(conn, "old", "mouse"); _paper(conn, "old", "naked_mole_rat"); _paper(conn, "stale", "mouse")
+    for sp in ("mouse", "naked_mole_rat"):
+        db.record_ingest(conn, "aging", sp, "q", 1, 1)
+    conn.execute("DROP TABLE doc_pair"); conn.commit(); conn.close()
+    conn = db.connect(path)
+    assert len(_col(conn, "SELECT pmid FROM doc_pair")) == 3
+    _redraw(monkeypatch, conn, "mouse", "aging", ["n1", "n2"])
+    assert _col(conn, "SELECT pmid FROM docs") == ["n1", "n2", "old"]
+
+
+def test_blank_and_real_rows_have_identical_keys(fresh):
+    """Asserted as set equality: three rounds of comparing hand-picked keys missed three."""
+    for i in range(5):
+        _paper(fresh, f"p{i}", "naked_mole_rat", text=REPAIR)
+        _paper(fresh, f"c{i}", "mouse", text="Telomere length was increased in these animals. " * 3)
+    fresh.commit()
+    graph.build(fresh, topic_keys=["aging"], log=lambda *a: None)
+    rows = graph.converge(fresh, topic_keys=["aging"])
+    real = next(r for r in rows if not r["panel_absent"])
+    blank = next(r for r in rows if r["panel_absent"])
+    assert set(real) == set(blank)
+    assert {k: type(v) for k, v in real["direction"].items()} == {k: type(v) for k, v in blank["direction"].items()}

@@ -53,6 +53,24 @@ CREATE TABLE IF NOT EXISTS doc_topic (
     PRIMARY KEY (pmid, topic_key)
 );
 CREATE INDEX IF NOT EXISTS doc_topic_topic ON doc_topic(topic_key);
+-- Which (topic, species) search brought a paper in. doc_species and doc_topic cannot answer
+-- that between them: a paper drawn for mouse/regeneration and rat/aging looks identical to
+-- one drawn for mouse/aging, and replacing one sample needs to know exactly whose it was.
+CREATE TABLE IF NOT EXISTS doc_pair (
+    pmid        TEXT NOT NULL,
+    topic_key   TEXT NOT NULL,
+    species_key TEXT NOT NULL,
+    PRIMARY KEY (pmid, topic_key, species_key)
+);
+CREATE INDEX IF NOT EXISTS doc_pair_pair ON doc_pair(topic_key, species_key);
+-- Which papers an extractor has read, for which topic's vocabulary. Findings alone cannot
+-- tell "read, and mentions nothing" from "never read", and a rate needs the difference.
+CREATE TABLE IF NOT EXISTS extraction (
+    pmid      TEXT NOT NULL,
+    topic_key TEXT NOT NULL,
+    extractor TEXT NOT NULL,
+    PRIMARY KEY (pmid, topic_key, extractor)
+);
 CREATE TABLE IF NOT EXISTS settings (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -244,6 +262,15 @@ def _migrate(conn: sqlite3.Connection) -> None:
                FROM doc_species GROUP BY species_key""",
             (today(), today()),
         )
+    # A database from before `doc_pair`: rebuild the claims from the pairs known to have been
+    # ingested. Where a paper has several species and topics this can over-claim, which is
+    # the safe direction - it keeps a link too long, never drops one still in use.
+    if not conn.execute("SELECT 1 FROM doc_pair LIMIT 1").fetchone():
+        conn.execute(
+            """INSERT OR IGNORE INTO doc_pair (pmid, topic_key, species_key)
+               SELECT ds.pmid, dt.topic_key, ds.species_key
+               FROM doc_species ds JOIN doc_topic dt ON dt.pmid = ds.pmid
+               JOIN ingest_state i ON i.topic_key = dt.topic_key AND i.species_key = ds.species_key""")
     _migrate_card_topics(conn)
 
 
@@ -353,6 +380,11 @@ def upsert_doc(conn: sqlite3.Connection, doc: dict, species_key: str | None, top
         conn.execute(
             "INSERT OR IGNORE INTO doc_topic (pmid, topic_key) VALUES (?, ?)",
             (doc["pmid"], topic_key),
+        )
+    if species_key and topic_key:
+        conn.execute(
+            "INSERT OR IGNORE INTO doc_pair (pmid, topic_key, species_key) VALUES (?, ?, ?)",
+            (doc["pmid"], topic_key, species_key),
         )
 
 
@@ -682,6 +714,9 @@ def save_custom_topic(conn: sqlite3.Connection, key: str, spec_json: str) -> Non
            ON CONFLICT(key) DO UPDATE SET spec_json = excluded.spec_json""",
         (key, spec_json, now_iso()),
     )
+    # The vocabulary may have changed, and a paper read for the old one says nothing about a
+    # mechanism added since: it would count as "read, and does not mention it".
+    conn.execute("DELETE FROM extraction WHERE topic_key = ?", (key,))
     conn.commit()
 
 
@@ -725,9 +760,49 @@ def forget_topic(conn: sqlite3.Connection, topic_key: str) -> int:
     leaves the text alone.
     """
     n = conn.execute("DELETE FROM doc_topic WHERE topic_key = ?", (topic_key,)).rowcount
-    conn.execute("DELETE FROM ingest_state WHERE topic_key = ?", (topic_key,))
+    for table in ("ingest_state", "doc_pair", "extraction"):
+        conn.execute(f"DELETE FROM {table} WHERE topic_key = ?", (topic_key,))
     conn.commit()
     return n
+
+
+def release_pair(conn: sqlite3.Connection, topic_key: str, species_key: str, pmids: list[str]) -> None:
+    """Withdraw one (topic, species) sample's claim on some papers.
+
+    Only that claim is deleted outright. Every other link follows from the claims left: the
+    species link while any topic drew the paper for that species, the topic link while any
+    species of that topic did, and the paper itself while any species is linked to it.
+    """
+    for i in range(0, len(pmids), 400):
+        chunk = pmids[i:i + 400]
+        marks = ",".join("?" * len(chunk))
+        conn.execute(f"DELETE FROM doc_pair WHERE topic_key = ? AND species_key = ? AND pmid IN ({marks})",
+                     [topic_key, species_key, *chunk])
+        conn.execute(
+            f"""DELETE FROM doc_species WHERE species_key = ? AND pmid IN ({marks})
+                AND pmid NOT IN (SELECT pmid FROM doc_pair WHERE species_key = ?)""",
+            [species_key, *chunk, species_key])
+        for table in ("doc_topic", "extraction"):
+            conn.execute(
+                f"""DELETE FROM {table} WHERE topic_key = ? AND pmid IN ({marks})
+                    AND pmid NOT IN (SELECT pmid FROM doc_pair WHERE topic_key = ?)""",
+                [topic_key, *chunk, topic_key])
+        # Findings are per species, so a paper that stays for another species must still
+        # lose the ones filed under this one.
+        conn.execute(
+            f"""DELETE FROM findings WHERE species_key = ? AND pmid IN ({marks})
+                AND pmid NOT IN (SELECT pmid FROM doc_species WHERE species_key = ?)""",
+            [species_key, *chunk, species_key])
+        for table in ("findings", "extraction", "fulltext_section", "fulltext", "docs"):
+            conn.execute(f"DELETE FROM {table} WHERE pmid IN ({marks}) "
+                         "AND pmid NOT IN (SELECT pmid FROM doc_species)", chunk)
+    conn.commit()
+
+
+def record_extraction(conn: sqlite3.Connection, pmid: str, topic_keys: list[str], extractor: str) -> None:
+    conn.executemany(
+        "INSERT OR IGNORE INTO extraction (pmid, topic_key, extractor) VALUES (?, ?, ?)",
+        [(pmid, t, extractor) for t in topic_keys])
 
 
 def forget_ingest_state(conn: sqlite3.Connection, topic_key: str) -> int:

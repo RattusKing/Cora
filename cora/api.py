@@ -317,7 +317,7 @@ def create_app(db_path: str | None = None, recheck_runner=None) -> FastAPI:
             c.close()
             raise HTTPException(status_code=400, detail=str(e))
         out = {"rows": [r for r in rows if r["n_lineages"] >= min_lineages],
-               "enrichment_text": graph.render_enrichment_by_topic(c, tks, min_tier=min_tier, rows=rows),
+               "enrichment_text": graph.render_enrichment_by_topic(c, tks, min_tier=min_tier),
                "text": graph.render_convergence(rows, min_lineages=min_lineages),
                "findings": graph.findings_count(c)}
         c.close()

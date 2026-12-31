@@ -206,8 +206,11 @@ def _enrichment_phrase(e: dict) -> str:
         e["direction"], "as common as")
     tail = "" if e["q"] < 0.05 else " · not significant"
     coarse = " · rests on under 5 comparator papers" if e.get("imprecise") else ""
+    # The comparison's own species count, not the card's: across topics or extractors the
+    # card can list several species while this rate rests on one.
+    only = " · ONE species, so not convergence" if e.get("n_species") == 1 else ""
     return (f"{size} {how} in {names} ({e['panel_rate']}% vs {e['control_rate']}% of "
-            f"papers, q={e['q']:.3f}){tail}{coarse}")
+            f"papers, q={e['q']:.3f}){tail}{coarse}{only}")
 
 
 def render_tight(card: Card, docs_by_pmid: dict[str, dict]) -> str:
@@ -237,16 +240,15 @@ def render_tight(card: Card, docs_by_pmid: dict[str, dict]) -> str:
                              f"predates the comparator panels)")
             continue
         e = cv.get("enrichment")
-        only = " · ONE species, so not convergence" if cv.get("n_species") == 1 else ""
         if not e and cv.get("enrichment_by_topic"):
             # A card spanning topics carries one comparison per topic. Pooling them would
             # bias the ratio, and printing the "not pooled" refusal on a card pointed the
             # reader at per-topic tables that a card does not have.
             for tk, per in sorted(cv["enrichment_by_topic"].items()):
-                lines.append(f"  vs ctl  [{tk}] {_enrichment_phrase(per)}{only}")
+                lines.append(f"  vs ctl  [{tk}] {_enrichment_phrase(per)}")
             continue
         if e:
-            lines.append(f"  vs ctl  {_enrichment_phrase(e)}{only}")
+            lines.append(f"  vs ctl  {_enrichment_phrase(e)}")
         elif cv.get("enrichment_unavailable"):
             lines.append(f"  vs ctl  not compared: {cv['enrichment_unavailable']}")
     pc = card.pattern_check

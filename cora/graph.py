@@ -368,6 +368,16 @@ def build(
                      AND mechanism IN ({','.join('?' * len(scope_vocab))})""",
                 [extractor.name, *chunk, *scope_vocab],
             )
+            # A model build writes its comparator rows under the lexicon, so it has to clear
+            # those too or two generations of them pile up.
+            ctl_chunk = [x for x in chunk if x in is_control] if lexicon_for_controls else []
+            if ctl_chunk:
+                conn.execute(
+                    f"""DELETE FROM findings WHERE extractor = ?
+                         AND pmid IN ({','.join('?' * len(ctl_chunk))})
+                         AND mechanism IN ({','.join('?' * len(scope_vocab))})""",
+                    [_lexicon.name, *ctl_chunk, *scope_vocab],
+                )
     stored = dropped = 0
     by_tier: Counter = Counter()
     by_mech: Counter = Counter()
@@ -383,6 +393,7 @@ def build(
         vocab = topics_mod.mechanisms_for(doc_topics or tks, conn)
         reader = (_lexicon if lexicon_for_controls and doc["pmid"] in is_control
                   else extractor)
+        db.record_extraction(conn, doc["pmid"], doc_topics or tks, reader.name)
         for f in reader.extract(doc, vocab):
             if check_item(EvidenceItem(pmid=f.pmid, quote=f.quote), {doc["pmid"]: doc}) is not None:
                 dropped += 1
@@ -509,18 +520,37 @@ def enrichment(
         elif r["species_key"] in ctl:
             sides["control"].add(r["pmid"])
     sides["control"] -= sides["panel"]
-    n_panel, n_ctl = len(sides["panel"]), len(sides["control"])
-    if not n_panel:
+    if not sides["panel"]:
         return _not_compared("no panel papers are stored for this topic yet")
-    if not n_ctl:
+    if not sides["control"]:
         return _not_compared(
             f"no comparator papers are stored yet - run `cora ingest --topic "
             f"{tks[0]} --species {sorted(ctl)[0]}` (and the other comparators)"
         )
+    # The denominator is the papers this extractor has READ. A paper stored but not read has
+    # no findings for a different reason than one that mentions nothing, and counting it
+    # drags its side's rate toward zero: an unread comparator corpus reports everything as
+    # hugely enriched, and an unread panel reports everything as depleted.
+    read = {r["pmid"] for r in conn.execute(
+        f"SELECT pmid FROM extraction WHERE extractor = ? AND topic_key IN ({marks})",
+        [extractor, *tks])}
+    unread = {side: len(pmids - read) for side, pmids in sides.items()}
+    for side, name in (("panel", "panel"), ("control", "comparator")):
+        if not sides[side] & read:
+            return _not_compared(
+                f"{len(sides[side])} {name} papers are stored but {extractor!r} has not read "
+                f"any of them - run `cora graph build --topic {tks[0]}`")
+        sides[side] &= read
+    n_panel, n_ctl = len(sides["panel"]), len(sides["control"])
 
     min_rank = TIER_RANK[min_tier]
     hits: dict[str, dict[str, set[str]]] = {m: {"panel": set(), "control": set()} for m in vocab}
     ctl_species: dict[str, set[str]] = defaultdict(set)
+    # Species with primary evidence, from the same reading as the rates. Taking this from
+    # `converge` let a model extractor's species count sit beside the lexicon's rate, which
+    # hid the "one species only" warning on a rate that rested on one species.
+    panel_support: dict[str, set[str]] = defaultdict(set)
+    rank = topics_mod.lineage_rank_for(tks, conn)
     for f in _load_findings(conn, extractor, tks):
         m = f["mechanism"]
         if m not in hits or f["tier"] == "tested_negative":
@@ -529,6 +559,8 @@ def enrichment(
             continue
         if f["pmid"] in sides["panel"] and f["species_key"] in panel:
             hits[m]["panel"].add(f["pmid"])
+            if f["evidence_type"] != "review":
+                panel_support[m].add(f["species_key"])
         elif f["pmid"] in sides["control"] and f["species_key"] in ctl:
             hits[m]["control"].add(f["pmid"])
             ctl_species[m].add(f["species_key"])
@@ -591,11 +623,16 @@ def enrichment(
             "control_papers_with": b_, "control_papers": n_ctl,
             "panel_rate": round(100 * a_ / n_panel, 1),
             "control_rate": round(100 * b_ / n_ctl, 1),
-            "enrichment": None if ratio is None else round(ratio, 2),
+            "enrichment": None if ratio is None else round(ratio, 3 if bound == "at most" else 2),
             "direction": direction,
             "p": round(raw[m], 5),
             "control_species_with": sorted(ctl_species[m]),
             "n_control_species_with": len(ctl_species[m]),
+            "supporting_species": sorted(panel_support[m]),
+            "n_species": len(panel_support[m]),
+            "n_lineages": len({_lineage(sp, rank) for sp in panel_support[m]}),
+            "panel_species": len(panel),
+            "unread": unread,
         }
     q = stats.benjamini_hochberg(raw)
     notes = [t.control_note for t in
@@ -603,60 +640,12 @@ def enrichment(
     for m, row in rows.items():
         row["q"] = q[m]
         row["control_notes"] = notes
-    # Distinguished by asking whether the comparator papers carry ANY finding at all, not
-    # whether they carry one from this topic's vocabulary. A narrow topic - which is what
-    # `cora topics --add` produces - can legitimately have comparators that never mention
-    # its one mechanism, and that is a real lower-bound enrichment, not a stale graph.
-    def _extracted(species_keys: set[str], any_extractor: bool = False) -> bool:
-        """Any finding from this extractor, on these species, WITHIN the topics in scope.
-
-        Topic scope matters: the rates come from a topic-scoped load, and mouse and rat
-        are comparators in four topics, so one aging finding would otherwise vouch for a
-        hibernation corpus nobody had extracted - and fabricate its enrichment.
-        """
-        keys = sorted(species_keys)
-        where = "extractor IS NOT NULL" if any_extractor else "extractor = ?"
-        args = ([] if any_extractor else [extractor]) + [*keys, *tks]
-        return bool(conn.execute(
-            f"""SELECT 1 FROM findings WHERE {where}
-                 AND species_key IN ({','.join('?' * len(keys))})
-                 AND pmid IN (SELECT pmid FROM doc_topic
-                              WHERE topic_key IN ({','.join('?' * len(tks))})) LIMIT 1""",
-            args).fetchone())
-
-    # The panel side, checked the same way. `build` writes comparator findings under the
-    # lexicon even during a model build, so a panel read only by the model has zero
-    # lexicon rows against real comparator counts - which reports every mechanism as MORE
-    # common in ordinary animals, the headline statistic with its sign flipped.
-    if (not any(r["panel_papers_with"] for r in rows.values())
-            and not _extracted(set(panel))
-            and _extracted(set(panel), any_extractor=True)):
-        # Narrowly the instrument mismatch, not an absent panel: the panel carries findings
-        # here, just from a DIFFERENT extractor. A panel with no findings at all is left
-        # alone, because "absent from the panel" is a real result this reports as an upper
-        # bound. The mismatch is not: `build` writes comparator findings under the lexicon
-        # even during a model build, so a model-only panel reads as zero against real
-        # comparator rates and flips every mechanism to "MORE common in ordinary animals".
-        return _not_compared(
-            f"the panel's findings in this topic come from another extractor, not "
-            f"'{extractor}', so its rate would read as zero against real comparator rates "
-            f"and every mechanism would report as MORE common in ordinary animals - run "
-            f"`cora graph build` so both sides are read by the same instrument")
-    extracted = _extracted(ctl)
-    if not any(r["control_papers_with"] for r in rows.values()) and not extracted:
-        # Every comparator rate zero is a pipeline failure, not a discovery: comparator
-        # papers are stored but carry no findings, so the graph was built before they
-        # arrived. Reporting 100x enrichment on eighteen mechanisms at once would be a
-        # spectacular false result, and this is exactly how it would have shipped.
-        return _not_compared(
-            f"{n_ctl} comparator papers are stored but none carries a finding from "
-            f"{extractor!r} - run `cora graph build` to extract them"
-        )
     return {
         "rows": rows,
         "extractor": extractor,
         "panel_papers": n_panel,
         "control_papers": n_ctl,
+        "unread": unread,
         "controls": sorted(ctl),
         "control_reasons": {k: config.SPECIES[k].control_reason for k in sorted(ctl) if k in config.SPECIES},
         "control_notes": [t.control_note for t in
@@ -803,65 +792,36 @@ def converge(
     # what mouse aging research is about, and nobody has looked for it in a long-lived
     # animal" - and on the aging corpus it is the kind of gap worth seeing.
     seen = {r["mechanism"] for r in rows}
-    # Built from a real row where there is one, so the two shapes cannot drift apart.
-    # A fixed key list, not `rows[0]`: a topic with no panel findings at all leaves
-    # `rows` empty, and a template built from {} omitted three keys while the comment
-    # above promised every row has the same shape.
-    template = {k: None for k in (
-        "mechanism", "label", "direction_consistency", "p_perm", "lineage_proxy")}
-    # Set explicitly, not by coercing rows[0]: `direction` is a {"up": n, "down": n} count
-    # that coercion flattened to {}, and with no rows at all both keys vanished - so
-    # `r["direction"]["up"]` raised on exactly the rows the comment promises are uniform.
-    if rows:
-        template.update({k: ([] if isinstance(v, list) else {} if isinstance(v, dict)
-                             else 0 if isinstance(v, int) and not isinstance(v, bool) else None)
-                         for k, v in rows[0].items()})
-    template.update({
-        # After the coercion, which flattened `direction` ({"up": n, "down": n}) to {} and,
-        # with no rows at all, dropped both keys - so `r["direction"]["up"]` raised on
-        # exactly the rows the comment below promises are uniformly shaped.
-        "direction": {"up": 0, "down": 0, "none": 0}, "perms": 0,
-    })
-    template.update({
-        "species": {}, "supporting_species": [], "n_species": 0, "lineages": [],
-        "n_lineages": 0, "panel_lineages": len({_lineage(sp, rank) for sp in panel}),
-        "panel_species": len(panel),
-        "lineage_proxy": f"taxonomic {rank} (coarse; no species tree yet)",
-        "n_primary_findings": 0, "n_negative": 0, "n_review_mentions": 0,
-        "direction_consistency": None, "p_perm": None, "topics": tks,
-        "panel_absent": False,
-    })
-    # Keys the real rows do not have must not appear on these either: a consumer that
-    # learns the shape from one row and reads it on another would get a KeyError.
-    for extra in ("best", "docs_per_species", "hallmarks"):
-        template.pop(extra, None)
-    # Built from whichever topic has the comparison, so a pure depletion is not dropped
-    # just because several topics are in scope.
     absent_source: dict[str, dict] = {}
     for one in enr_by_topic.values():
         for mech, e in one["rows"].items():
             absent_source.setdefault(mech, e)
     for mech, e in sorted(absent_source.items()):
-        # Either a pure depletion (comparators only) or absent from both sides; both are
-        # real information and neither has a panel finding to emit a row from.
-        if mech in seen or e["panel_papers_with"]:
+        if mech in seen or any(one["rows"].get(mech, {}).get("panel_papers_with")
+                               for one in enr_by_topic.values()):
             continue
-        # Shaped exactly like every other row - same keys, same types - so a consumer
-        # iterating them cannot hit a KeyError, and `render_convergence` cannot print a
-        # bare "class" where it expects the explanatory lineage string.
-        blank = dict(template)
-        blank.update({
-            "mechanism": mech, "label": MECHANISMS[mech]["label"],
-            # Only when ONE topic is in scope, exactly like the real rows: otherwise a
-            # consumer takes the `if enrichment:` branch and prints one arbitrary topic's
-            # ratio with no topic label at all.
+        # The same keys as a real row, which a test holds the two to.
+        rows.append({
+            "mechanism": mech,
+            "label": MECHANISMS[mech]["label"],
+            "hallmarks": MECHANISMS[mech].get("hallmarks", []),
+            "species": {}, "supporting_species": [], "n_species": 0,
+            "lineages": [], "n_lineages": 0,
+            "n_primary_findings": 0, "n_negative": 0, "n_review_mentions": 0,
+            "direction": {"up": 0, "down": 0}, "direction_consistency": None,
+            "p_perm": None, "perms": perms,
+            "lineage_proxy": f"taxonomic {rank} (coarse; no species tree yet)",
+            "topics": tks,
+            "panel_lineages": len({_lineage(sp, rank) for sp in panel}),
+            "panel_species": len(panel),
+            # Only with ONE topic in scope, like the real rows: otherwise a card prints one
+            # arbitrary topic's ratio with no topic label.
             "enrichment": e if len(tks) == 1 else None,
             "enrichment_unavailable": enr.get("unavailable"),
-            "enrichment_by_topic": {tk: r["rows"].get(mech) for tk, r in enr_by_topic.items()
-                                    if r["rows"].get(mech)},
+            "enrichment_by_topic": {tk: one["rows"][mech] for tk, one in enr_by_topic.items()
+                                    if one["rows"].get(mech)},
             "panel_absent": True,
         })
-        rows.append(blank)
     rows.sort(key=lambda r: (-r["n_lineages"], r["p_perm"] if r["p_perm"] is not None else 1.0, -r["n_primary_findings"]))
     return rows
 
@@ -914,149 +874,93 @@ def card_convergence(conn, pattern: str, rows: list[dict] | None = None, topic_k
 
 
 def render_enrichment_by_topic(conn, topic_keys: list[str] | None = None,
-                               min_tier: str = "mention", rows: list[dict] | None = None,
-                               extractor: str | None = None, perms: int | None = None) -> str:
-    """The enrichment table(s): one per topic, each computed for that topic alone.
+                               min_tier: str = "mention") -> str:
+    """The enrichment table(s), one per topic, each against that topic's own comparators.
 
-    Pooling denominators across topics manufactures findings, so each topic is measured
-    against its own comparators. Each block is a full single-topic `converge`, so its
-    species and lineage columns, its "one species only" flag and its panel-absent rows all
-    belong to the topic in its heading.
+    Rendered from `enrichment` rather than from `converge` rows, so every column - rates,
+    species, lineages, the "one species only" flag - comes from one topic and one reading.
     """
     from . import topics as topics_mod
 
     tks = topics_mod.resolve(topic_keys, conn)
+    results = {tk: enrichment(conn, [tk], min_tier=min_tier) for tk in tks}
     if len(tks) == 1:
-        return render_enrichment(rows if rows is not None
-                                 else converge(conn, topic_keys=tks, min_tier=min_tier))
-    out, missing = [], []
-    for tk in tks:
-        # The caller's extractor and perms carry through: without them a model-extractor
-        # run showed lexicon rates beside model-derived species and lineage columns, and
-        # `--perms 0` still paid for 200 permutations per topic. perms=0 is enough here -
-        # this table does not use p_perm - but an explicit value from the caller wins.
-        block = render_enrichment(converge(
-            conn, topic_keys=[tk], min_tier=min_tier, extractor=extractor,
-            perms=0 if perms is None else perms))
-        if block and "not compared against anything" not in block:
-            out += [f"--- {tk} ---", block, ""]
-        else:
-            # That topic's OWN reason, which carries the fix ("run `cora ingest --topic
-            # ... --species ...`"), never the cross-topic placeholder. A topic with no
-            # rows at all renders as "", so the reason is read from `enrichment` directly.
-            why = (block or "").replace("not compared against anything: ", "").strip()
-            if not why:
-                why = enrichment(conn, [tk], min_tier=min_tier).get(
-                    "unavailable") or "no comparison available"
-            missing.append(f"  {tk}: {why}")
-    if not out:
+        one = results[tks[0]]
+        return (_enrichment_table(list(one["rows"].values())) if one["rows"]
+                else f"not compared against anything: {one['unavailable']}")
+    missing = [f"  {tk}: {one['unavailable']}" for tk, one in results.items() if not one["rows"]]
+    if len(missing) == len(tks):
         return "\n".join(["no topic in scope has a comparison yet:"] + missing)
-    head = ["each topic is compared against its own comparators; the panel:comparator "
-            "ratio differs per topic, so the rates are never pooled", ""]
+    out = ["each topic is compared against its own comparators; the panel:comparator "
+           "ratio differs per topic, so the rates are never pooled"]
     if missing:
-        head = head[:1] + ["no comparison for:"] + missing + [""]
-    return "\n".join(head + out).rstrip()
-
-
-def _render_enrichment_by_topic_unused(conn, topic_keys: list[str], min_tier: str = "mention") -> str:
-    """One table per topic, because a pooled table across topics is not a valid number.
-
-    `converge` can span topics; `enrichment` cannot pool them. So a multi-topic run shows
-    each topic's comparison in turn rather than one figure the denominators do not support.
-    """
-    enr = enrichment(conn, topic_keys, min_tier=min_tier)
-    per = enr.get("by_topic")
-    if not per:
-        return ""
-    out = [enr["unavailable"], ""]
-    for tk, one in per.items():
-        rows = converge(conn, topic_keys=[tk], min_tier=min_tier)
-        out.append(f"--- {tk} ---")
-        out.append(render_enrichment(rows) or f"  {one.get('unavailable', 'no comparison')}")
-        out.append("")
-    return "\n".join(out).rstrip()
+        out += ["no comparison for:"] + missing
+    for tk, one in results.items():
+        if one["rows"]:
+            out += ["", f"--- {tk} ---", _enrichment_table(list(one["rows"].values()))]
+    return "\n".join(out)
 
 
 def render_enrichment(rows: list[dict], width: int = 96) -> str:
-    """The enrichment table. With several topics in scope, one table per topic.
-
-    A dedicated `render_enrichment_by_topic` existed and nothing called it, so every
-    multi-topic install printed the refusal and no tables at all. Handled here instead,
-    because this is the function every surface already calls.
-    """
-    # Single topic only. A per-topic block must come from a single-topic `converge`, not
-    # from pooled rows: the rates would be that topic's while the species, lineage and
-    # "one species only" columns stayed pooled, and the panel-absent rows - the largest
-    # depletion the corpus can show - are only built for a single-topic run. The surfaces
-    # call `render_enrichment_by_topic`, which does exactly that.
-    return _render_enrichment_one(rows, width)
+    """The table for a single-topic `converge`, from the comparison its rows carry."""
+    es = [r["enrichment"] for r in rows if r.get("enrichment")]
+    if es:
+        return _enrichment_table(es, width)
+    reason = next((r["enrichment_unavailable"] for r in rows if r.get("enrichment_unavailable")), None)
+    return f"not compared against anything: {reason}" if reason else ""
 
 
-def _render_enrichment_one(rows: list[dict], width: int = 96) -> str:
-    """The enrichment table: how much more often each mechanism appears than in comparators.
+def _enrichment_table(es: list[dict], width: int = 96) -> str:
+    """How much more often each mechanism appears in the panel than in its comparators.
 
     This leads the report because it is the statistic that survived its own control
-    experiment. Breadth across lineages is printed below it for reference, not as the
-    headline, because on a saturated panel breadth cannot discriminate.
+    experiment. Breadth across lineages is printed below it for reference: on a saturated
+    panel breadth cannot discriminate.
     """
-    enr = [r for r in rows if r.get("enrichment")]
-    if not enr:
-        reason = next((r.get("enrichment_unavailable") for r in rows
-                       if r.get("enrichment_unavailable")), None)
-        return f"not compared against anything: {reason}" if reason else ""
-    n_panel = enr[0]["enrichment"]["panel_papers"]
-    n_ctl = enr[0]["enrichment"]["control_papers"]
-    names = ", ".join(config.SPECIES[k].name if k in config.SPECIES else k
-                      for k in enr[0]["enrichment"].get("controls", []))
     out = [
-        f"enrichment: {n_panel} panel papers vs {n_ctl} comparator papers ({names})",
+        f"enrichment: {es[0]['panel_papers']} panel papers vs {es[0]['control_papers']} "
+        f"comparator papers ({', '.join(es[0]['control_names'])})",
         f"{'mechanism':<22}{'panel%':>8}{'ctl%':>7}{'enrich':>9}{'q':>8}{'species':>9}{'lin':>5}",
     ]
-    absent = [r for r in enr if r["enrichment"]["enrichment"] is None]
-    measured = [r for r in enr if r["enrichment"]["enrichment"] is not None]
-    ranked = sorted(measured, key=lambda r: -r["enrichment"]["enrichment"])
-    over = [r for r in ranked if r["enrichment"]["enrichment"] >= 1]
-    under = [r for r in ranked if r["enrichment"]["enrichment"] < 1]
+    ranked = sorted((e for e in es if e["enrichment"] is not None), key=lambda e: -e["enrichment"])
+    absent = [e for e in es if e["enrichment"] is None]
 
-    def line(r: dict) -> str:
-        e = r["enrichment"]
-        n_sp = r["n_species"]
-        # A mechanism found in ONE species is not convergence however enriched it is: the
-        # naked mole-rat's hyaluronan is a famous single-species result, and printing 20x
-        # beside it without this would read as a cross-species pattern.
-        # Both, not either: a single-species mechanism that also failed the correction is
-        # the row most in need of each warning, and picking one dropped the other.
-        flag = ("" if e["q"] < 0.05 else "  n.s.") + ("  one species only" if n_sp == 1 else "")
-        # One marker, not two stacked: a lower bound IS the coarser statement, and
-        # ">=58.1x" already tells the reader not to read the digits closely.
+    def line(e: dict) -> str:
+        # Both flags, not either: one species is not convergence however enriched it is, and
+        # a row that also failed the correction needs each warning.
+        flag = ("" if e["q"] < 0.05 else "  n.s.") + ("  one species only" if e["n_species"] == 1 else "")
+        # One marker, not two stacked: a bound is already the coarser statement.
         if e["bound"] == "at least":
             shown = f">={e['enrichment']:.1f}x"
         elif e["bound"] == "at most":
             shown = f"<={e['enrichment']:.3f}x"
-        elif e.get("imprecise"):
+        elif e["imprecise"]:
             shown = f"~{e['enrichment']:.1f}x"
         else:
             shown = f"{e['enrichment']:.2f}x"
-        return (f"{r['mechanism']:<22}{e['panel_rate']:>8.1f}{e['control_rate']:>7.1f}"
-                f"{shown:>9}{e['q']:>8.3f}{n_sp:>7}/{r.get('panel_species') or n_sp:<2}"
-                f"{r['n_lineages']:>4}{flag}")
+        return (f"{e['mechanism']:<22}{e['panel_rate']:>8.1f}{e['control_rate']:>7.1f}"
+                f"{shown:>9}{e['q']:>8.3f}{e['n_species']:>7}/{e['panel_species']:<2}"
+                f"{e['n_lineages']:>4}{flag}")
 
-    out += [line(r) for r in over]
+    out += [line(e) for e in ranked if e["enrichment"] >= 1]
+    under = [line(e) for e in ranked if e["enrichment"] < 1]
     if under:
-        out.append("--- under-represented: present, but MORE common in ordinary animals ---")
-        out += [line(r) for r in under]
+        out += ["--- under-represented: MORE common in ordinary animals than in the panel ---"] + under
     if absent:
         out.append(f"not mentioned on either side (no rate to compare): "
-                   f"{', '.join(r['mechanism'] for r in absent)}")
-    if any(r["enrichment"].get("imprecise") and not r["enrichment"]["bound"]
-           for r in measured):
+                   f"{', '.join(e['mechanism'] for e in absent)}")
+    if any(e["imprecise"] and not e["bound"] for e in ranked):
         out.append("~ = rests on fewer than 5 comparator papers, so the ratio is coarse "
                    "(the q-value still holds)")
     out.append("q = Benjamini-Hochberg adjusted across this topic's mechanisms; a mechanism is "
                "counted once per paper")
+    waiting = es[0]["unread"]
+    if waiting["panel"] or waiting["control"]:
+        out.append(f"left out: {waiting['panel']} panel and {waiting['control']} comparator papers "
+                   "stored but not read yet - run `cora graph build`")
     import textwrap
 
-    for note in enr[0]["enrichment"].get("control_notes", []):
+    for note in es[0].get("control_notes", []):
         body = textwrap.wrap(re.sub(r"\s+", " ", note), max(40, width - 9)) or [""]
         out.append("caveat:  " + "\n         ".join(body))
     return "\n".join(out)
