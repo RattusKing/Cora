@@ -4,6 +4,8 @@ Every test here goes through the same entry points the MCP tools call, so they c
 real path a user's assistant takes. The protocol adapter is tested separately.
 """
 
+from pathlib import Path
+
 import pytest
 
 from cora import connect, db, generate, ledger, metrics
@@ -505,3 +507,32 @@ def test_a_fabricated_prior_paper_is_reported_not_just_dropped(conn):
     assert "not in Cora's corpus" in out["nearest_prior_dropped"]["why"]
     assert ledger.get(conn, out["id"]).draft.nearest_prior_pmid is None
     assert "nearest_prior_dropped" not in _submit(conn, query="clean")
+
+
+# --- which database, and whether it holds anything -----------------------------------
+
+def test_status_names_the_database_it_is_reading(db_file):
+    c = db.connect(db_file)
+    status = connect.corpus_status(c)
+    c.close()
+    assert Path(status["database"]).resolve() == db_file.resolve()
+    assert "empty" not in status  # it holds papers, so there is nothing to warn about
+
+
+def test_an_empty_database_says_so_and_says_where_it_is(tmp_path):
+    # A connector pointed at the wrong folder used to look exactly like one with nothing
+    # on the subject: zero counts, no explanation. The caller has to be able to tell the
+    # user which file Cora is reading and how it gets filled.
+    path = tmp_path / "elsewhere" / "cora.db"
+    c = db.connect(path)
+    status = connect.corpus_status(c)
+    c.close()
+    assert status["abstracts_all_topics"] == 0
+    assert Path(status["database"]).resolve() == path.resolve()
+    assert status["database"] in status["empty"]
+    assert "cora setup" in status["empty"]
+    assert "CORA_DATA_DIR" in status["empty"]
+
+
+def test_status_of_an_in_memory_database_does_not_invent_a_path(conn):
+    assert connect.corpus_status(conn)["database"] == ":memory:"

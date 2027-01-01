@@ -106,7 +106,9 @@ def corpus_status(conn) -> dict:
     registry = topics.all_topics(conn)
     have = ingest.up_to_date_pairs(conn)
     by_topic = db.count_docs_by_topic(conn)
-    return {
+    total = db.count_docs(conn)
+    status = {
+        "database": _database_path(conn),
         "enabled_topics": tks,
         "topics": [
             {
@@ -126,12 +128,31 @@ def corpus_status(conn) -> dict:
             for k in tks
         ],
         "abstracts_in_scope": db.count_docs(conn, tks),
-        "abstracts_all_topics": db.count_docs(conn),
+        "abstracts_all_topics": total,
         "full_text": _fulltext_status(conn, tks),
         "cards": len(ledger.list_cards(conn, include_archived=True, limit=10000)),
         "note": "Enabled topics scope every search and card. Topics marked beta have a "
                 "mechanism lexicon that has not yet been checked against real abstracts.",
     }
+    if not total:
+        # Said outright, because a connector reading the wrong file otherwise looks exactly
+        # like one that has nothing on the subject: zero counts and no explanation.
+        status["empty"] = (
+            f"This database holds no papers, so every search will come back empty. Cora is "
+            f"reading {status['database']}. The user fills it by running `cora setup` in a "
+            f"terminal. If they already have, this is not the database that run filled: "
+            f"`cora setup` prints the one it used, and starting the connector with "
+            f"CORA_DATA_DIR set to that file's folder points Cora back at it."
+        )
+    return status
+
+
+def _database_path(conn) -> str:
+    """The file this connection is reading, as SQLite itself reports it."""
+    for row in conn.execute("PRAGMA database_list"):
+        if row[1] == "main":
+            return row[2] or ":memory:"
+    return ":memory:"
 
 
 def _fulltext_status(conn, tks: list[str]) -> dict:
