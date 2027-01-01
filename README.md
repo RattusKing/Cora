@@ -6,6 +6,9 @@
 *Use it from the command line, from a web page, or as a connector inside the AI assistant
 you already have — the citation gate is the same in all three.*
 
+**Early release.** The aging topic is ready and the other four are beta. Its author is its
+first user, so expect rough edges, and please open an issue for anything Cora gets wrong.
+
 Cora points at one research question at a time — a **topic** — and drafts one *hypothesis
 card* at a time from real papers about the animals that solved it, then checks the card
 twice before it can be believed:
@@ -74,12 +77,13 @@ health; Cora is not a tool for making anything more dangerous.
 | Connector (MCP) | Done: `cora connect` exposes Cora as an MCP server, so the assistant you already pay for drafts the cards and Cora still decides what survives. 15 tools, including `read_paper` and `search_passages` so the caller can read the methods and results rather than only the abstract; runs on your machine against your own database. Every connector card is flagged until *you* record an independent verdict (`cora check`), because the drafting model cannot grade its own work. Retried submissions are counted separately so a rejected citation cannot flatter the fabrication rate. Design note: `docs/Cora-Connector.md` |
 | Review page | Done: `/review` in the web UI and `cora review` in the terminal. Each quote is highlighted **inside its own abstract**, with the paper's type, retraction flags, age and what the gate deleted. The highlight is tied to the citation gate itself, so it marks exactly what Cora verified or nothing at all — never a guessed span. Verdicts recorded here are the user's own |
 | Full text (PMC) | Done: `cora fulltext` fetches the body of every paper PubMed Central serves and stores it by section. On the aging corpus that is **360 of 669 papers (54%), 14.8M characters across 6,102 sections** — about 25× the text of an abstract per paper. The gate reads it, so a card can quote a sample size or a control instead of a conclusion, and `quote_not_in_paper` is only ever said of a paper whose body Cora actually holds. `read_paper` and `search_passages` let a connector caller read the methods and search inside the papers. Full text is stored **locally only**: most of these papers carry no open licence |
-| Tests | 274 passing on Python 3.10–3.13; no network, no credentials. GitHub Actions runs them on every pull request and every push to `main` |
+| Tests | 485 passing on Python 3.10–3.13; no network, no credentials. GitHub Actions runs them on every pull request and every push to `main` |
 | One-command setup | `cora setup` picks topics on first run, then runs PubMed ingest, AnAge, graph build and a canary check, reports each step, and is safe to re-run. Re-run: about 1 second |
-| Real-data checks | November 2026, all five topics against live PubMed: **6,553 unique abstracts** over 34 topic/species pairs (aging 662, regeneration 3,593, hibernation 1,535, low-oxygen 558, cancer resistance 422; a paper two topics both find is stored once), **34,732 findings with 0 dropped by the gate**, canaries 96 of 96 known-bad caught and 20 of 20 known-good passed. A fresh **aging-only** install reproduces at 662 abstracts / 1,717 findings, 0 dropped, canaries 95 of 95 — and still **no mechanism beats the null** (lowest permutation p = 0.49). (Findings are per paper *and* species, so the same topic yields more of them inside a multi-topic corpus, where a paper can carry species links from another topic's panel; the aging-only figure is the reproducible one.) A fresh single-topic install takes about 3 minutes of PubMed fetching; a re-run about 1 second. Reviewing the new lexicons on those abstracts found and fixed two real bugs (below). AnAge 4,645 rows. Mock cards gate cleanly in every topic |
+| Real-data checks | Clean installs against live PubMed, 31 December 2026 and 1 January 2027, comparators included. **Aging**, installed from GitHub the way a stranger would: 670 panel abstracts (1,817 with comparators), 4,070 findings, **0 dropped by the gate**, canaries 95 of 95 known-bad caught and 20 of 20 known-good passed, setup in 75 seconds. **The four beta topics**: 9,828 abstracts (6,119 in the panels), 43,683 findings, 0 dropped, canaries 93 of 93 and 20 of 20; about 30 seconds for hibernation and 6 minutes for the other three together. A re-run takes about 1 second. What the comparison shows is under [What the comparison found](#what-the-comparison-found). AnAge 4,645 rows. Mock cards gate cleanly in every topic |
 | Lexicon review (the new topics) | Sampling real findings for all 19 new mechanism keys found two defects, both fixed: (1) a negation in **one clause** marked the whole sentence negative — "AMPK increased in adipose tissue, *but* not in liver" was recorded as a negative result for adipose tissue; tier and direction are now read from the clauses that name the mechanism, which cut mixed-sentence negatives from 45% to 27% of all negatives, the remainder being genuine; (2) a bare "nitrogen balance" pattern matched brain glutamine metabolism, not muscle sparing. The four new lexicons stay **beta** until they have been used |
 | Independent review | A second pass over the diff found 11 further defects, all fixed and tested: a `graph build` whose scope was empty wiped every finding; the clause rule could turn a reported null into positive support ("driven by enhanced DNA repair, *but* … did not differ"); a topic loaded from JSON was never checked against the species and mechanism registries; an empty mechanism list meant *every* mechanism; two display paths ignored the enabled topics; `ledger --topic` applied its limit before the filter; scoped counts reported species outside the panel; an edited topic never re-fetched; `--remove a b` deleted `a` before failing on `b`; `setup --topic` silently changed the remembered default; and `ingest_state.stored` doubled on `--refresh` |
-| **Not yet verified** | **Live model calls.** The build environment had no credentials, so real drafting, the real judge, and the rewrite have never been run against the API. They follow the documented structured-output call shape and fail with a clear message when credentials are missing |
+| Connector, end to end | 1 January 2027, on that fresh install: an AI assistant connected over MCP, searched the corpus and submitted one card with four real quotes and one invented on purpose. The gate verified the four and deleted the fifth, and the card was left flagged for a human check |
+| **Not yet verified** | **`cora ask` with an API key.** The built-in drafter, the second-model judge and the rewrite have never been run against the API; they follow the documented structured-output call shape and fail with a clear message when credentials are missing. **The connector inside the Claude desktop app** has not been tried either: the test above spoke the same protocol from a script |
 
 **What's next**, in order, per `docs/Cora-Red-Team.md` §5. Everything on the v0.3 build list
 through graph-lite now exists, plus topics; what remains needs either a model key or use.
@@ -94,9 +98,14 @@ previous phase has been used.**
 ## Quickstart
 
 ```bash
+git clone https://github.com/RattusKing/Cora
+cd Cora
 pip install -e ".[dev]"          # on a restricted network add --no-build-isolation
-cora setup                       # everything a fresh install needs, in one step (~20 s); safe to re-run
+cora setup                       # everything a fresh install needs, in one step; safe to re-run
 ```
+
+The first `cora setup` downloads the papers and takes about a minute and a half. After that
+it takes about a second.
 
 That's the whole install. Then:
 
@@ -248,7 +257,7 @@ cora canary                      # prove the gate catches known-bad citations on
 cora recheck                     # weekly: fetch only new abstracts, flag corrected sources, report what changed
 cora recheck --report            # print the last report without fetching
 cora graph build                 # gate-verified findings from every abstract (lexicon; --model for the model extractor)
-cora graph converge              # mechanisms ranked by independent lineages, with a permutation p-value
+cora graph converge              # each mechanism against the comparator animals, then its breadth across lineages
 cora graph converge --min-tier association --min-lineages 3
 cora graph show dna_repair       # every finding for one mechanism, per species, with its verbatim quote
 cora graph converge --topic hibernation      # any command that reads the corpus takes --topic
@@ -386,6 +395,9 @@ almost completely (11 and 33 in common out of roughly 390 each), which was not p
 replication but works as one. The same nine mechanisms were significant both times and none
 crossed over. The sizes moved by as much as half.
 
+A third draw, from a fresh install on 1 January 2027, agrees: the same nine again, with
+cancer resistance at 31× and DNA repair at 3.2×.
+
 For the other nine no difference survives correction, **including the four most-cited
 hallmarks of aging**: oxidative stress (0.93×), mitochondria (1.11×), proteostasis (1.23×)
 and inflammation (0.75×, q 0.069). **No mechanism is significantly depleted.**
@@ -479,13 +491,14 @@ of the eight species.
   species count.
 - **A permutation null on every mechanism.** Mechanism labels are shuffled across primary
   findings (preserving each species' finding count) and the number of lineages a label
-  reaches by chance is compared with the observed number. The first real run is the honest
-  result: the broad mechanisms reach all five lineages and **none beats the null**. That is
-  what mentions in abstracts can and cannot show, and Cora says so instead of calling it
-  convergence.
-- **Cards carry it.** When a card's pattern names a mechanism, the card shows that
-  mechanism's lineages, species, negatives and p-value, computed from the findings, never
-  asserted by the drafter.
+  reaches by chance is compared with the observed number. The broad mechanisms reach all
+  five lineages and **none beats this null**, because breadth is saturated: most mechanisms
+  appear in ordinary animals too. That is why breadth is no longer the headline. The
+  comparison against comparator animals is, and it is described under
+  [What the comparison found](#what-the-comparison-found).
+- **Cards carry it.** When a card's pattern names a mechanism, the card shows how much more
+  often that mechanism is mentioned than in the comparator animals, with its lineages,
+  species and negatives, all computed from the findings, never asserted by the drafter.
 
 ## Evaluation
 
@@ -508,8 +521,8 @@ human labels before it is trusted. `eval/` holds the tooling:
 ## Layout
 
 ```
-cora/           config · db · ingest · anage · retrieve · card · gate · verify · llm · generate · ledger · recheck · graph · setup · metrics · label · evalset · cli · api
-cora/static/    the single-page UI (ask, what changed, convergence, ranked cards, expand, feedback, export, check-in)
+cora/           config · topics · db · ingest · pmc · anage · retrieve · card · gate · verify · llm · generate · ledger · recheck · graph · stats · connect · mcp_server · review · setup · metrics · label · evalset · cli · api
+cora/static/    the web UI (ask, what changed, convergence, ranked cards, expand, feedback, export, check-in) and the review page
 tests/          pytest, no network, no credentials
 eval/           labeling and scoring tools, closed-book control, gold questions
 docs/           the design trail (below)
