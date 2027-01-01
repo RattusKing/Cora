@@ -404,7 +404,40 @@ GRAPH_PERMUTATIONS = int(os.environ.get("CORA_GRAPH_PERMUTATIONS", "200"))
 CONTROL_SAMPLE = int(os.environ.get("CORA_CONTROL_SAMPLE", "400"))
 
 # --- paths ---------------------------------------------------------------
-DATA_DIR = Path(os.environ.get("CORA_DATA_DIR", "data"))
+def default_data_dir(package_dir: Path | None = None) -> Path:
+    """Where Cora keeps its data when CORA_DATA_DIR is not set. Always absolute.
+
+    Never the working directory. `cora connect` is started by another program (Claude
+    Desktop, Claude Code, a scheduler) from a directory of that program's choosing; when
+    this was the relative path "data", a connector started that way opened a new, empty
+    database beside the app instead of the one `cora setup` had filled. It connected,
+    answered, and reported no papers.
+
+    From a source checkout (`pip install -e`, the documented install) it is the checkout's
+    own `data/`, which is where a `cora setup` run in that folder has always put it, so no
+    existing install moves. A copy installed into site-packages has no folder of its own to
+    sit beside, so it gets one per user.
+    """
+    package_dir = package_dir or Path(__file__).resolve().parent
+    root = package_dir.parent
+    if (root / "pyproject.toml").is_file():
+        return root / "data"
+    try:
+        return Path.home() / ".cora"
+    except RuntimeError:  # no home directory at all (a bare container): as it was before
+        return Path.cwd() / "data"
+
+
+def _data_dir() -> Path:
+    given = os.environ.get("CORA_DATA_DIR")
+    if not given:
+        return default_data_dir()
+    # `~` is expanded here because an app's config file has no shell to do it, and the
+    # path is made absolute so that every message printing it says where the data really is.
+    return Path(os.path.abspath(os.path.expanduser(given)))
+
+
+DATA_DIR = _data_dir()
 DB_PATH = DATA_DIR / "cora.db"
 SNAPSHOT_DIR = DATA_DIR / "snapshots"  # raw PubMed XML, never re-fetched for an eval
 MANIFEST_PATH = DATA_DIR / "manifest.json"  # PMID list + download date (committed)

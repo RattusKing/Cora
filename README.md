@@ -77,12 +77,12 @@ health; Cora is not a tool for making anything more dangerous.
 | Connector (MCP) | Done: `cora connect` exposes Cora as an MCP server, so the assistant you already pay for drafts the cards and Cora still decides what survives. 15 tools, including `read_paper` and `search_passages` so the caller can read the methods and results rather than only the abstract; runs on your machine against your own database. Every connector card is flagged until *you* record an independent verdict (`cora check`), because the drafting model cannot grade its own work. Retried submissions are counted separately so a rejected citation cannot flatter the fabrication rate. Design note: `docs/Cora-Connector.md` |
 | Review page | Done: `/review` in the web UI and `cora review` in the terminal. Each quote is highlighted **inside its own abstract**, with the paper's type, retraction flags, age and what the gate deleted. The highlight is tied to the citation gate itself, so it marks exactly what Cora verified or nothing at all — never a guessed span. Verdicts recorded here are the user's own |
 | Full text (PMC) | Done: `cora fulltext` fetches the body of every paper PubMed Central serves and stores it by section. On the aging corpus that is **360 of 669 papers (54%), 14.8M characters across 6,102 sections** — about 25× the text of an abstract per paper. The gate reads it, so a card can quote a sample size or a control instead of a conclusion, and `quote_not_in_paper` is only ever said of a paper whose body Cora actually holds. `read_paper` and `search_passages` let a connector caller read the methods and search inside the papers. Full text is stored **locally only**: most of these papers carry no open licence |
-| Tests | 485 passing on Python 3.10–3.13; no network, no credentials. GitHub Actions runs them on every pull request and every push to `main` |
+| Tests | 494 passing on Python 3.10–3.13; no network, no credentials. GitHub Actions runs them on every pull request and every push to `main` |
 | One-command setup | `cora setup` picks topics on first run, then runs PubMed ingest, AnAge, graph build and a canary check, reports each step, and is safe to re-run. Re-run: about 1 second |
 | Real-data checks | Clean installs against live PubMed, 31 December 2026 and 1 January 2027, comparators included. **Aging**, installed from GitHub the way a stranger would: 670 panel abstracts (1,817 with comparators), 4,070 findings, **0 dropped by the gate**, canaries 95 of 95 known-bad caught and 20 of 20 known-good passed, setup in 75 seconds. **The four beta topics**: 9,828 abstracts (6,119 in the panels), 43,683 findings, 0 dropped, canaries 93 of 93 and 20 of 20; about 30 seconds for hibernation and 6 minutes for the other three together. A re-run takes about 1 second. What the comparison shows is under [What the comparison found](#what-the-comparison-found). AnAge 4,645 rows. Mock cards gate cleanly in every topic |
 | Lexicon review (the new topics) | Sampling real findings for all 19 new mechanism keys found two defects, both fixed: (1) a negation in **one clause** marked the whole sentence negative — "AMPK increased in adipose tissue, *but* not in liver" was recorded as a negative result for adipose tissue; tier and direction are now read from the clauses that name the mechanism, which cut mixed-sentence negatives from 45% to 27% of all negatives, the remainder being genuine; (2) a bare "nitrogen balance" pattern matched brain glutamine metabolism, not muscle sparing. The four new lexicons stay **beta** until they have been used |
 | Independent review | A second pass over the diff found 11 further defects, all fixed and tested: a `graph build` whose scope was empty wiped every finding; the clause rule could turn a reported null into positive support ("driven by enhanced DNA repair, *but* … did not differ"); a topic loaded from JSON was never checked against the species and mechanism registries; an empty mechanism list meant *every* mechanism; two display paths ignored the enabled topics; `ledger --topic` applied its limit before the filter; scoped counts reported species outside the panel; an edited topic never re-fetched; `--remove a b` deleted `a` before failing on `b`; `setup --topic` silently changed the remembered default; and `ingest_state.stored` doubled on `--refresh` |
-| Connector, end to end | 1 January 2027, on that fresh install: an AI assistant connected over MCP, searched the corpus and submitted one card with four real quotes and one invented on purpose. The gate verified the four and deleted the fifth, and the card was left flagged for a human check |
+| Connector, end to end | 1 January 2027, on that fresh install: an AI assistant connected over MCP, searched the corpus and submitted one card with four real quotes and one invented on purpose. The gate verified the four and deleted the fifth, and the card was left flagged for a human check. Started from an unrelated folder, the way an app starts it, the connector read the same database (670 abstracts); before this fix it opened a new, empty one there |
 | **Not yet verified** | **`cora ask` with an API key.** The built-in drafter, the second-model judge and the rewrite have never been run against the API; they follow the documented structured-output call shape and fail with a clear message when credentials are missing. **The connector inside the Claude desktop app** has not been tried either: the test above spoke the same protocol from a script |
 
 **What's next**, in order, per `docs/Cora-Red-Team.md` §5. Everything on the v0.3 build list
@@ -235,10 +235,18 @@ Quit and reopen the app afterwards; on Windows escape the backslashes
 (`"C:\\Users\\you\\...\\cora.exe"`). Then ask it something like *"ask Cora what it has
 on DNA repair and extreme lifespan, then draft a card"*.
 
+Cora reads the `data/` folder inside the Cora folder wherever the app starts it from, so
+the connector sees the papers `cora setup` fetched without any further setting. To keep the
+data somewhere else, set `CORA_DATA_DIR` for both: in your terminal before `cora setup`,
+and in the app's config as `"env": {"CORA_DATA_DIR": "/absolute/path/to/folder"}` beside
+`"args"` (Claude Code: `claude mcp add -e CORA_DATA_DIR=/absolute/path/to/folder ...`).
+
 Troubleshooting: run `/absolute/path/to/cora connect` in a terminal first — it should start
 and sit waiting on stdin, which is correct for a stdio server. If the app still will not
 connect, its logs carry the server's stderr (macOS `~/Library/Logs/Claude/mcp*.log`,
 Windows `%APPDATA%\Claude\logs`). Moving or recreating the virtualenv breaks the path.
+If it connects but says Cora has no papers, ask it for Cora's corpus status: the answer
+names the database file Cora is reading, and `cora setup` prints the one it filled.
 
 Every command:
 
@@ -295,7 +303,7 @@ is not science.
 | `CORA_JUDGE_MODEL` | `claude-sonnet-5` | judge model; must differ from the drafter |
 | `CORA_PATTERN_RETRIES` | `1` | rewrites allowed when the judge says "stronger" (0 = fail immediately) |
 | `CORA_LLM` | unset | `mock` forces the mock drafter everywhere |
-| `CORA_DATA_DIR` | `data` | where the SQLite database and XML snapshots live |
+| `CORA_DATA_DIR` | `data/` in the Cora folder | where the SQLite database and XML snapshots live; the same folder wherever Cora is started from (`~/.cora` if Cora was installed as a copy rather than with `pip install -e`) |
 | `NCBI_API_KEY` | unset | raises the E-utilities rate limit from 3 to 10 requests/s |
 | `NCBI_EMAIL` | unset | passed to E-utilities if set; never defaulted |
 
